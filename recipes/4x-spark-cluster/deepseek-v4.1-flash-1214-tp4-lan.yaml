@@ -1,0 +1,95 @@
+# Recipe: DeepSeek-V4.1-Flash-1214 on 4x DGX Spark, TP=4 over the 10 GbE LAN,
+# DSpark speculative decoding (7 draft tokens), 1M-token context.
+#
+# For spark-vllm-docker (https://github.com/eugr/spark-vllm-docker). Adapted from its
+# recipes/4x-spark-cluster/deepseek-v4.1-flash.yaml for clusters WITHOUT a 200G switch:
+# all four Sparks talk NCCL over TCP on the 10 GbE port.
+#
+# Run from the head node (rank 0, serves the API), with a cluster config listing the four
+# nodes' 10 GbE IPs (see env/tp4-lan.env.example):
+#   ./run-recipe.sh recipes/4x-spark-cluster/deepseek-v4.1-flash-1214-tp4-lan.yaml \
+#       --config .env.tp4 --no-ray -d --name dsv41tp4
+#
+# Weights: model is the Hugging Face repo deepseek-ai/DeepSeek-V4.1-Flash-1214 (~510 GB).
+# Every node needs its own copy in the HF cache (~/.cache/huggingface/hub); the launcher
+# mounts the cache. The engram tables (~203 GB) are read from each node's local copy.
+#
+# Why TP=4 (and not PP=4 or TP=2 x PP=2):
+#   - Disk engram (table_memory=disk) requires pipeline_parallel_size=1.
+#   - With the engram tables in memory, no pipeline split fits in 4x ~121 GiB.
+#   - V4.1 pipeline cuts that need a cross-stage cache relay require FlashMLA (SM90/SM100);
+#     on GB10 (SM121) the legal cuts leave layers 20-39 (~145 GB) on one stage.
+#
+# Network: without a 200G switch the CX7 links only connect pairs, so the b12x RoCE
+# all-reduce can't span four ranks. NCCL runs over TCP on the 10 GbE port (IB disabled).
+# That path is latency-bound, not bandwidth-bound: ~1.2 of 10 Gb/s used during decode,
+# ~0.3 ms per kernel-TCP hop x ~550 sequential hops per step = ~185 ms per decode step.
+# With a 200G switch: remove NCCL_IB_DISABLE and set VLLM_ENABLE_ROCE_ALLREDUCE=1
+# (= the upstream recipe).
+#
+# Measured on 4x DGX Spark, 10 GbE, December 2026:
+#   single stream: code 24.5-27 tok/s, explanations ~18, open chat ~12.6 (mean 18.4)
+#   TTFT ~0.5 s short prompt, ~5 s at 6k tokens
+#   16 parallel streams: ~110 tok/s sustained total (~7 per stream)
+#   DSpark num_speculative_tokens swept 1,3,5,6,7,8,9,11: 7 best (2.02 accepted per step);
+#   re-sweep after any network change, the optimum shifts when the per-step cost drops.
+# Memory per Spark (vLLM log): weights 74.2 GiB, KV cache 16.0 GiB (~15M tokens cluster-wide
+#   at max_num_seqs 16), CUDA graphs 3.2 GiB; ~16 GiB left for the OS and the engram page cache.
+# Startup: weights load ~30 s. The first start (and the first after changing max_num_seqs)
+#   spends 15-30 min on B12X kernel calibration, cached in ~/.cache/b12x; later starts ~5 min.
+
+recipe_version: "1"
+name: DeepSeek-V4.1-Flash-1214 (TP=4, LAN, DSpark)
+description: Original DeepSeek-V4.1-Flash-1214 on four DGX Sparks, TP=4 over 10 GbE, B12X + DSpark
+
+model: deepseek-ai/DeepSeek-V4.1-Flash-1214
+
+container: vllm-node-b12x
+
+build_args:
+  - --exp-b12x
+
+cluster_only: true
+
+defaults:
+  port: 8000
+  host: 0.0.0.0
+  tensor_parallel: 4
+  block_size: 256
+  gpu_memory_utilization: 0.87
+  max_model_len: 1048576           # native 1M context
+  max_num_seqs: 16                  # was 2; decode is latency-bound, so concurrent streams share each step
+  max_num_batched_tokens: 4096
+  num_speculative_tokens: 7         # best of a 1-11 sweep on this setup (see header)
+
+env:
+  NCCL_IB_DISABLE: "1"
+  B12X_COMPILE_WORKERS: "4"
+  CUTE_DSL_ARCH: "sm_121a"
+  VLLM_USE_V2_MODEL_RUNNER: "1"
+  VLLM_USE_BREAKABLE_CUDAGRAPH: "1"
+  VLLM_MXFP8_LM_HEAD: "1"
+
+command: |
+  vllm serve deepseek-ai/DeepSeek-V4.1-Flash-1214 \
+      --served-model-name dsv41-flash \
+      --host {host} \
+      --port {port} \
+      --dtype bfloat16 \
+      --tensor-parallel-size {tensor_parallel} \
+      --load-format b12x \
+      --block-size {block_size} \
+      --enable-prefix-caching \
+      --gpu-memory-utilization {gpu_memory_utilization} \
+      --max-model-len {max_model_len} \
+      --max-num-seqs {max_num_seqs} \
+      --max-num-batched-tokens {max_num_batched_tokens} \
+      --limit-mm-per-prompt '{{"image":1}}' \
+      --engram-config '{{"cpu_offload":false,"table_memory":"disk"}}' \
+      --linear-backend b12x \
+      --moe-backend b12x \
+      --attention-backend b12x \
+      --speculative-config '{{"method":"dspark","num_speculative_tokens":{num_speculative_tokens},"draft_tensor_parallel_size":{tensor_parallel},"attention_backend":"B12X","draft_sample_method":"probabilistic","rejection_sample_method":"standard","enable_adaptive_verification":true}}' \
+      --reasoning-parser deepseek_v41 \
+      --tool-call-parser deepseek_v41 \
+      --enable-auto-tool-choice
