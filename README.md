@@ -11,6 +11,7 @@ on real hardware; its header documents why it's configured the way it is.
 | Recipe | Model | Hardware | Notes |
 |---|---|---|---|
 | [`2x-spark-pair/qwen4-35b-a3b-nvfp4-tp2.yaml`](recipes/2x-spark-pair/qwen4-35b-a3b-nvfp4-tp2.yaml) | [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | 2x DGX Spark, direct 200G cable | TP=2, NVFP4 KV cache, MTP k=3, 1M context, ~50–54 tok/s |
+| [`4x-spark-cluster/deepseek-v4.1-flash-1214-tp4-ring.yaml`](recipes/4x-spark-cluster/deepseek-v4.1-flash-1214-tp4-ring.yaml) | [deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) | 4x DGX Spark, **switchless 200G RDMA ring** (4 QSFP56 cables) | TP=4, DSpark k=7, 1M context, vision; **~66 tok/s single, ~216 sustained at 16** |
 | [`4x-spark-cluster/deepseek-v4.1-flash-1214-tp4-lan.yaml`](recipes/4x-spark-cluster/deepseek-v4.1-flash-1214-tp4-lan.yaml) | [deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) | 4x DGX Spark, **no 200G switch** (10 GbE) | TP=4, DSpark k=7, 1M context, engram tables on NVMe |
 
 ## DeepSeek-V4.1-Flash-1214 on 4x DGX Spark over 10 GbE
@@ -31,7 +32,7 @@ each other over RoCE; this one runs NCCL over TCP on the 10 GbE port instead.
 The 10 GbE link is the bottleneck through **latency, not bandwidth**: ~12% of the link is
 used during decode, but each of the ~550 sequential all-reduce hops per step costs ~0.3 ms
 through the kernel TCP stack. RDMA between all four Sparks (a 200G switch, or a switchless
-ring) should be several times faster.
+ring) is several times faster: see the next section.
 
 ### Requirements
 
@@ -66,6 +67,42 @@ Expect 15–30 minutes on the first start while the B12X kernels calibrate (cach
   load. Raising it triggers a new one-time kernel calibration.
 - **With a 200G switch**, remove `NCCL_IB_DISABLE` and set `VLLM_ENABLE_ROCE_ALLREDUCE=1`,
   which turns this into the upstream recipe.
+
+## DeepSeek-V4.1-Flash-1214 on 4x DGX Spark over a switchless 200G ring
+
+Four QSFP56 cables, no switch: Port0 of each Spark to Port1 of the next, back to the first. NCCL's
+ring all-reduce only ever talks to its two neighbours, and each neighbour is at the other end of a
+cable, so stock NCCL runs at full cable speed. Opposite Sparks have no cable, which is why the recipe
+forces the ring algorithm and lazy connection (details in its header).
+
+**Measured (December 2026), same model and settings as the 10 GbE recipe:**
+
+| | 10 GbE (TCP) | 200G ring (RDMA) | |
+|---|---|---|---|
+| Single stream, mean of code/explain/chat | 18.4 tok/s | **65.9 tok/s** (83 on code) | 3.6× |
+| Time to first token, short prompt | ~0.5 s | **~0.2 s** | 2.5× |
+| 16 streams, sustained total | ~110 tok/s | **~216 tok/s** | 2× |
+| 4-way all-reduce, 64 KB | 1549 µs | **58.7 µs** | 26× |
+| Per cable | – | 195.5 Gb/s, 1.45 µs | |
+
+**Setup:**
+
+1. Power the Sparks off, cable the loop, power on (a port cabled while running can stay slow until a reboot).
+2. Address the ring with spark-vllm-docker's helper, nodes listed in cable order (dry run first, then `--yes`):
+   ```bash
+   ./setup-cluster.sh --topology ring --env-file .env.ring --dry-run <n1> <n2> <n3> <n4>
+   ```
+   It writes `.env.ring` (see [`env/tp4-ring.env.example`](env/tp4-ring.env.example)) and can undo itself with `--restore`.
+3. Check each cable: `ib_write_bw` on both PCIe halves at once should give ~98 + 98 Gb/s.
+4. Launch from the first node:
+   ```bash
+   ./run-recipe.sh recipes/4x-spark-cluster/deepseek-v4.1-flash-1214-tp4-ring.yaml \
+       --config .env.ring --no-ray -d --name dsv41ring
+   ```
+   The log should show NCCL 2.30 or newer and all four RoCE devices.
+
+Credit: the ring settings follow the NVIDIA developer-forum write-up "Switchless 4× DGX Spark at TP=4
+with Stock NCCL", and the addressing is spark-vllm-docker's `setup-cluster.sh --topology ring`.
 
 ## Qwen4-35B-A3B-NVFP4 on a 2x DGX Spark pair
 

@@ -1,0 +1,102 @@
+# Recipe: DeepSeek-V4.1-Flash-1214 on 4x DGX Spark, TP=4 over a SWITCHLESS 200G RDMA RING,
+# DSpark speculative decoding (7 draft tokens), 1M-token context, vision (999 images per request).
+#
+# For spark-vllm-docker (https://github.com/eugr/spark-vllm-docker). Same model, engine and settings as
+# deepseek-v4.1-flash-1214-tp4-lan.yaml; only the network differs.
+#
+# Cabling: four QSFP56 cables in a loop, Port0 of each Spark -> Port1 of the next, back to the first.
+#   No switch. Cable all four while the Sparks are powered off (or reboot after): a port cabled
+#   while running can stay at ~13 Gb/s until the next reboot.
+# Addressing: spark-vllm-docker's setup-cluster.sh --topology ring (8 x /24, one per PCIe half per
+#   cable, MTU 9000). List the nodes in cable order; that order becomes the TP rank order:
+#     ./setup-cluster.sh --topology ring --env-file .env.ring --dry-run <n1> <n2> <n3> <n4>
+#   then the same with --yes. It writes .env.ring (see env/tp4-ring.env.example) and can --restore.
+#
+# Run from the first node (rank 0, serves the API):
+#   ./run-recipe.sh recipes/4x-spark-cluster/deepseek-v4.1-flash-1214-tp4-ring.yaml \
+#       --config .env.ring --no-ray -d --name dsv41ring
+#
+# Why it works without a switch: NCCL's ring all-reduce only talks to the next and previous rank,
+# and each of those is at the other end of a cable. Opposite Sparks have no cable, so:
+#   - NCCL_ALGO=Ring (the tree pairs opposite ranks),
+#   - NCCL_CUMEM_ENABLE=1 + NCCL_RUNTIME_CONNECT=1 (lazy connect; otherwise NCCL opens the tree's
+#     connections at init and hangs on ibv_modify_qp timeouts),
+#   - NCCL_IB_SUBNET_AWARE_ROUTING=1 (needs NCCL >= 2.30; the vllm-node-b12x image loads 2.32.x),
+#   - the b12x one-shot RoCE all-reduce OFF (it talks to every rank).
+#
+# Measured on 4x DGX Spark, December 2026 (vs the same recipe over 10 GbE TCP):
+#   per cable: 195.5 Gb/s (97.8 + 97.8 over both PCIe halves), 1.45 us RDMA latency
+#   4-way all-reduce: 37.7 us at 8 KB, 58.7 us at 64 KB (10 GbE TCP: 1026 / 1549 us)
+#   single stream: code ~83 tok/s, explanations ~67, open chat ~47 (mean 65.9; 10 GbE: 18.4) = 3.6x
+#   TTFT ~0.2 s short prompt; 16 streams: ~216 tok/s sustained total (10 GbE: ~110) = 2x
+#   MTP acceptance unchanged (~2 tokens per step): the gain is the cheaper step, ~185 ms -> ~45 ms.
+# Weights: deepseek-ai/DeepSeek-V4.1-Flash-1214 (~510 GB) in every node's HF cache.
+
+recipe_version: "1"
+name: DeepSeek-V4.1-Flash-1214 (TP=4, 200G ring, DSpark)
+description: Original DeepSeek-V4.1-Flash-1214 on four DGX Sparks, TP=4 over a switchless 200G RDMA ring, B12X + DSpark
+
+model: deepseek-ai/DeepSeek-V4.1-Flash-1214
+
+container: vllm-node-b12x
+
+build_args:
+  - --exp-b12x
+
+cluster_only: true
+
+defaults:
+  port: 8000
+  host: 0.0.0.0
+  tensor_parallel: 4
+  block_size: 256
+  gpu_memory_utilization: 0.85     # ~5 GB free per node for the OS; lower it to co-host a small model (0.78 left room for Whisper at 0.06)
+  max_model_len: 1048576           # native 1M context
+  max_num_seqs: 16
+  max_num_batched_tokens: 4096
+  num_speculative_tokens: 7         # best of a 1-11 sweep on the 10 GbE run; may differ on the ring
+
+env:
+  NCCL_IB_DISABLE: "0"
+  NCCL_NET: "IB"
+  NCCL_NET_PLUGIN: "none"
+  NCCL_IB_HCA: "rocep1s0f0,roceP2p1s0f0,rocep1s0f1,roceP2p1s0f1"
+  NCCL_IB_SUBNET_AWARE_ROUTING: "1"
+  NCCL_IB_MERGE_NICS: "0"
+  NCCL_CROSS_NIC: "1"
+  NCCL_ALGO: "Ring"
+  NCCL_CUMEM_ENABLE: "1"
+  NCCL_RUNTIME_CONNECT: "1"
+  NCCL_IB_ROCE_VERSION_NUM: "2"
+  NCCL_IB_ADDR_FAMILY: "AF_INET"
+  NCCL_DEBUG: "VERSION"
+  VLLM_ENABLE_ROCE_ALLREDUCE: "0"
+  B12X_COMPILE_WORKERS: "4"
+  CUTE_DSL_ARCH: "sm_121a"
+  VLLM_USE_V2_MODEL_RUNNER: "1"
+  VLLM_USE_BREAKABLE_CUDAGRAPH: "1"
+  VLLM_MXFP8_LM_HEAD: "1"
+
+command: |
+  vllm serve deepseek-ai/DeepSeek-V4.1-Flash-1214 \
+      --served-model-name dsv41-flash \
+      --host {host} \
+      --port {port} \
+      --dtype bfloat16 \
+      --tensor-parallel-size {tensor_parallel} \
+      --load-format b12x \
+      --block-size {block_size} \
+      --enable-prefix-caching \
+      --gpu-memory-utilization {gpu_memory_utilization} \
+      --max-model-len {max_model_len} \
+      --max-num-seqs {max_num_seqs} \
+      --max-num-batched-tokens {max_num_batched_tokens} \
+      --limit-mm-per-prompt '{{"image":999}}' \
+      --engram-config '{{"cpu_offload":false,"table_memory":"disk"}}' \
+      --linear-backend b12x \
+      --moe-backend b12x \
+      --attention-backend b12x \
+      --speculative-config '{{"method":"dspark","num_speculative_tokens":{num_speculative_tokens},"draft_tensor_parallel_size":{tensor_parallel},"attention_backend":"B12X","draft_sample_method":"probabilistic","rejection_sample_method":"standard","enable_adaptive_verification":true}}' \
+      --reasoning-parser deepseek_v41 \
+      --tool-call-parser deepseek_v41 \
+      --enable-auto-tool-choice

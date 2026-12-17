@@ -1,5 +1,8 @@
 # Recipe: DeepSeek-V4.1-Flash-1214 on 4x DGX Spark, TP=4 over the 10 GbE LAN,
 # DSpark speculative decoding (7 draft tokens), 1M-token context.
+# Images: 999 per request (vLLM's default). Clients resend the whole chat each turn, so this caps the
+# images in one conversation; the upstream recipe's 1 fails agents at the second screenshot.
+# Faster alternative with four QSFP56 cables and no switch: deepseek-v4.1-flash-1214-tp4-ring.yaml (3.6x).
 #
 # For spark-vllm-docker (https://github.com/eugr/spark-vllm-docker). Adapted from its
 # recipes/4x-spark-cluster/deepseek-v4.1-flash.yaml for clusters WITHOUT a 200G switch:
@@ -56,7 +59,7 @@ defaults:
   host: 0.0.0.0
   tensor_parallel: 4
   block_size: 256
-  gpu_memory_utilization: 0.87
+  gpu_memory_utilization: 0.85     # was 0.87: ~5 GB free per node for the OS
   max_model_len: 1048576           # native 1M context
   max_num_seqs: 16                  # was 2; decode is latency-bound, so concurrent streams share each step
   max_num_batched_tokens: 4096
@@ -84,7 +87,7 @@ command: |
       --max-model-len {max_model_len} \
       --max-num-seqs {max_num_seqs} \
       --max-num-batched-tokens {max_num_batched_tokens} \
-      --limit-mm-per-prompt '{{"image":1}}' \
+      --limit-mm-per-prompt '{{"image":999}}' \
       --engram-config '{{"cpu_offload":false,"table_memory":"disk"}}' \
       --linear-backend b12x \
       --moe-backend b12x \
