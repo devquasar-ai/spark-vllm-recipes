@@ -50,7 +50,7 @@ defaults:
   host: 0.0.0.0
   tensor_parallel: 4
   block_size: 256
-  gpu_memory_utilization: 0.85     # ~5 GB free per node for the OS; lower it to co-host a small model (0.78 left room for Whisper at 0.06)
+  gpu_memory_utilization: 0.85     # ~5 GB free per node for the OS; lower it if another model shares a node
   max_model_len: 1048576           # native 1M context
   max_num_seqs: 16
   max_num_batched_tokens: 4096
