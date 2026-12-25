@@ -11,6 +11,7 @@ on real hardware; its header documents why it's configured the way it is.
 | Recipe | Model | Hardware | Notes |
 |---|---|---|---|
 | [`2x-spark-pair/qwen4-35b-a3b-nvfp4-tp2.yaml`](recipes/2x-spark-pair/qwen4-35b-a3b-nvfp4-tp2.yaml) | [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | 2x DGX Spark, direct 200G cable | TP=2, NVFP4 KV cache, MTP k=3, 1M context, ~50–54 tok/s |
+| [`4x-spark-cluster/glm-5.4-nvfp4-tp4-ring.yaml`](recipes/4x-spark-cluster/glm-5.4-nvfp4-tp4-ring.yaml) | [DevQuasar/zai-org.GLM-5.4-BF16-NVFP4](https://huggingface.co/DevQuasar/zai-org.GLM-5.4-BF16-NVFP4) | 4x DGX Spark, **switchless 200G RDMA ring** | TP=4, 16K context, text only, prebuilt vLLM PR image plus a mod; proof of concept, ~10 tok/s |
 | [`4x-spark-cluster/deepseek-v4.1-flash-1214-tp4-ring.yaml`](recipes/4x-spark-cluster/deepseek-v4.1-flash-1214-tp4-ring.yaml) | [deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) | 4x DGX Spark, **switchless 200G RDMA ring** (4 QSFP56 cables) | TP=4, DSpark k=7, 1M context, vision; **~66 tok/s single, ~216 sustained at 16** |
 | [`4x-spark-cluster/deepseek-v4.1-flash-1214-tp4-lan.yaml`](recipes/4x-spark-cluster/deepseek-v4.1-flash-1214-tp4-lan.yaml) | [deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) | 4x DGX Spark, **no 200G switch** (10 GbE) | TP=4, DSpark k=7, 1M context, engram tables on NVMe |
 
@@ -103,6 +104,55 @@ forces the ring algorithm and lazy connection (details in its header).
 
 Credit: the ring settings follow the NVIDIA developer-forum write-up "Switchless 4× DGX Spark at TP=4
 with Stock NCCL", and the addressing is spark-vllm-docker's `setup-cluster.sh --topology ring`.
+
+## GLM-5.4 NVFP4 on 4x DGX Spark over a switchless 200G ring
+
+A proof that the 442.6 GB [NVFP4 checkpoint](https://huggingface.co/DevQuasar/zai-org.GLM-5.4-BF16-NVFP4)
+runs on four Sparks. Weights take 100 GiB of each node's memory, so context and KV cache are small, and it
+is not tuned for speed.
+
+**Measured (December 2026):**
+
+| | |
+|---|---|
+| Single stream decode | ~10 tok/s |
+| Time to first token | ~0.6 s short prompt, ~8 s at 4K tokens |
+| Context | 16,384 tokens, 2 requests at once; 40,762 tokens of KV cache |
+| Memory per Spark | 100.4 GiB weights, 4.8–6.3 GiB free while serving |
+| Startup | ~6 minutes |
+
+Checked with short math, code, reasoning, Hungarian, tool-call and 4K-token retrieval prompts. No quality
+benchmark has been run. Images, video and speculative decoding (MTP) are off.
+
+**Setup:**
+
+1. Cable and address the ring as in steps 1–3 of the DeepSeek ring section above.
+2. The image needs no action: the recipe pulls
+   [`devquasarai/vllm-glm54-spark:pr77220-f7cfc345-sm121`](https://hub.docker.com/r/devquasarai/vllm-glm54-spark)
+   (arm64, 27 GB) and copies it to the other nodes. GLM-5.4 is not in vLLM main yet, so it is a build of
+   [PR #77220](https://github.com/vllm-project/vllm/pull/77220). To build it yourself, run this and add
+   `--container vllm-glm54` to the launch command:
+   ```bash
+   ./build-and-copy.sh -t vllm-glm54 --vllm-repo https://github.com/JaredforReal/vllm.git \
+       --vllm-ref f7cfc345b990792972fa1fbde2c08fbc2e52ae18 --flashinfer-ref v0.7.4 --gpu-arch 12.1a
+   ```
+3. Put the model in the Hugging Face cache **on every node**: `hf download DevQuasar/zai-org.GLM-5.4-BF16-NVFP4`
+   once, then copy `~/.cache/huggingface/hub/models--DevQuasar--zai-org.GLM-5.4-BF16-NVFP4` to the others.
+4. Stop everything else that uses memory on the Sparks, then launch from the first node:
+   ```bash
+   cd spark-vllm-docker
+   cp -r /path/to/spark-vllm-recipes/mods/glm54-sm12x mods/
+   cp /path/to/spark-vllm-recipes/recipes/4x-spark-cluster/glm-5.4-nvfp4-tp4-ring.yaml recipes/4x-spark-cluster/
+   ./run-recipe.sh recipes/4x-spark-cluster/glm-5.4-nvfp4-tp4-ring.yaml \
+       --config .env.ring --no-ray -d --name glm54ring
+   ```
+
+The API comes up at `http://<head-ip>:8000/v1`, model name `glm-5.4`.
+
+[`mods/glm54-sm12x`](mods/glm54-sm12x) is required: it adds a sparse attention kernel that runs on the
+Spark, fixes per-layer quantization for GLM-5.4's looped layers, and reads this checkpoint's scale tensors
+with the right type (without it the output is gibberish). Its README lists each change. The attention
+kernel is from [TheNetEagle/glm54-gb10](https://github.com/TheNetEagle/glm54-gb10) (Apache-2.0).
 
 ## Qwen4-35B-A3B-NVFP4 on a 2x DGX Spark pair
 
