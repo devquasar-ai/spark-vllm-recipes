@@ -118,7 +118,7 @@ split over the nodes to reach 262K context. It is not tuned for speed.
 | Single stream decode | 8.5–9.0 tok/s |
 | Time to first token | ~0.5–0.9 s short prompt, ~10 s at 4K tokens, ~39 s at 15K, ~12.5 min at 257K |
 | Context | 262,144 tokens, up to 32 parallel requests; 268,580 tokens of KV cache |
-| Memory per Spark | 100.4 GiB weights; 2.2 GiB free on the first node at the lowest point, 3.3 GiB or more on the others |
+| Memory per Spark | 100.4 GiB weights; 2.2 GiB free on the first node at the lowest point, 3.2 GiB or more on the others |
 | Startup | ~6 minutes |
 
 Parallel requests, with ~510-token prompts and 256 tokens of output, all started together:
