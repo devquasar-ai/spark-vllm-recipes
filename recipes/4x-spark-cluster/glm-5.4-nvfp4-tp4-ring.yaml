@@ -1,7 +1,8 @@
 # Recipe: GLM-5.4 NVFP4 on 4x DGX Spark, TP=4 over a SWITCHLESS 200G RDMA ring.
 #
 # STATUS: works (2026-12-25) with 262,144 tokens of context, MTP speculative decoding and up to 32 parallel
-# requests. Math, code and tool-call prompts and a fact hidden in a 4K-token prompt were answered correctly.
+# requests. Math, code and tool-call prompts and a fact hidden in a 4K-token prompt were answered correctly,
+# and all 3 facts hidden in a 257K-token prompt were found (~13 min to read it).
 # No quality benchmark has been run. ~102 GiB of weights per node, startup ~6 min, 4.0 GiB of memory free on
 # the first node at the lowest point with 32 users.
 #

@@ -116,7 +116,7 @@ split over the nodes to reach 262K context. MTP speculative decoding and CUDA gr
 | | |
 |---|---|
 | Decode, one request | ~21.5 tok/s on average, 12.3 without MTP |
-| Time to first token | ~0.5–1.5 s short prompt, ~12 s at 4K tokens; ~12.5 min at 257K, measured before the speed tuning |
+| Time to first token | ~0.5–1.5 s short prompt, ~12 s at 4K tokens; ~13 min at 257K |
 | Context | 262,144 tokens, up to 32 parallel requests |
 | KV cache | 264,371 tokens, 4-bit (`nvfp4_ds_mla`), split over the 4 Sparks |
 | Memory per Spark | ~102 GiB weights; 4.0 GiB free on the first node at the lowest point with 32 users, 5.4 GiB or more on the others |
@@ -161,8 +161,8 @@ Per user is the mean decode speed after the first token. Total is all output tok
 | 6 | 19.0 | 19.4 | 27.0 |
 | 7 | 18.8 | 20.7 | 25.2 |
 
-Checked with short math, code and tool-call prompts and a fact hidden in a 4K-token prompt; before the speed
-tuning, also with 3 facts hidden in a 257K-token prompt (all found). No quality benchmark has been run. Images
+Checked with short math, code and tool-call prompts and a fact hidden in a 4K-token prompt, and
+with 3 facts hidden in a 257K-token prompt (all found). No quality benchmark has been run. Images
 and video are off.
 
 **Setup:**
