@@ -123,7 +123,7 @@ split over the nodes to reach 262K context. It is not tuned for speed.
 
 Checked with short math, code and tool-call prompts, and with 3 facts hidden in 4K, 16K, 60K and 257K-token
 prompts (all found). No quality benchmark has been run. Images, video and speculative decoding (MTP) are off.
-For short prompts, the header of the recipe lists options for a 16K-context setup that is faster (10.7 tok/s, ~575 tok/s prompt processing, measured with the previous version of the mod) and serves 2 requests at once.
+For short prompts, the header of the recipe lists options for a 16K-context setup that is faster (9.8 tok/s, ~615 tok/s prompt processing) and serves 2 requests at once.
 
 **Setup:**
 

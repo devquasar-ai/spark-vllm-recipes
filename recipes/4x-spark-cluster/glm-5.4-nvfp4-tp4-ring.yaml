@@ -7,8 +7,8 @@
 # on the first node at the lowest point.
 #
 # Long context comes from splitting the KV cache over the 4 nodes (--decode-context-parallel-size 4) and
-# storing it in 4 bits (nvfp4_ds_mla). For short prompts, this is faster (10.7 tok/s decode, ~575 tok/s
-# prompt; measured with the previous version of the mod) and serves 2 requests at once, with 16K context:
+# storing it in 4 bits (nvfp4_ds_mla). For short prompts, this is faster (9.8 tok/s decode, ~615 tok/s
+# prompt) and serves 2 requests at once, with 16K context:
 #   append: -- --decode-context-parallel-size 1 --kv-cache-dtype fp8_ds_mla \
 #              --kv-cache-memory-bytes 2500000000 --max-model-len 16384 --max-num-seqs 2
 #
