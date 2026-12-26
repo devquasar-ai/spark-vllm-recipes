@@ -1,16 +1,27 @@
 # Recipe: GLM-5.4 NVFP4 on 4x DGX Spark, TP=4 over a SWITCHLESS 200G RDMA ring.
 #
-# STATUS: works (2026-12-25) with 262,144 tokens of context, one request at a time. Math, code and tool-call
+# STATUS: works (2026-12-25) with 262,144 tokens of context and up to 32 parallel requests. Math, code and tool-call
 # prompts were answered correctly, and all 3 facts hidden in 4K, 16K, 60K and 257K-token prompts were found.
 # No quality benchmark has been run. Measured: 8.5-9.0 tok/s decode, ~345-410 tok/s prompt processing (4K tokens
-# ~10 s, 257K tokens ~12.5 min), 100.4 GiB of weights per node, startup ~6 min, 2.6 GiB of memory free
+# ~10 s, 257K tokens ~12.5 min), 100.4 GiB of weights per node, startup ~6 min, 2.2 GiB of memory free
 # on the first node at the lowest point.
 #
+# Parallel requests (~510-token prompts, 256 tokens out, all started together):
+#   users   per user tok/s   total tok/s   mean time to first token
+#     1          8.6              8.2            1.6 s
+#     2          8.0             14.9            2.4 s
+#     4          6.8             24.7            3.8 s
+#     8          4.6             33.1            6.4 s
+#    16          2.8             39.7           11.4 s
+#    32          2.0             53.3           21.8 s
+# Per user is decode speed after the first token; total is all output over the whole run, prompts included.
+# All requests share the 268,580-token KV cache, so only one can use the full context at a time.
+#
 # Long context comes from splitting the KV cache over the 4 nodes (--decode-context-parallel-size 4) and
-# storing it in 4 bits (nvfp4_ds_mla). For short prompts, this is faster (9.8 tok/s decode, ~615 tok/s
-# prompt) and serves 2 requests at once, with 16K context:
+# storing it in 4 bits (nvfp4_ds_mla). For short prompts, this is faster (~10 tok/s decode, ~615 tok/s
+# prompt, 69.5 tok/s total for 32 users) with 16K context and a 40,762-token KV cache:
 #   append: -- --decode-context-parallel-size 1 --kv-cache-dtype fp8_ds_mla \
-#              --kv-cache-memory-bytes 2500000000 --max-model-len 16384 --max-num-seqs 2
+#              --kv-cache-memory-bytes 2500000000 --max-model-len 16384
 #
 # For spark-vllm-docker (https://github.com/eugr/spark-vllm-docker). Cabling, ring addressing and the
 # NCCL settings are the same as in deepseek-v4.1-flash-1214-tp4-ring.yaml; see its header.
@@ -60,7 +71,7 @@ defaults:
   gpu_memory_utilization: 0.88     # startup check only (~109 GiB is free by then): kv_cache_memory_bytes sets the KV size
   kv_cache_memory_bytes: 2100000000   # 268,580 tokens
   max_model_len: 262144
-  max_num_seqs: 1
+  max_num_seqs: 32
   max_num_batched_tokens: 1024
 
 env:

@@ -117,13 +117,26 @@ split over the nodes to reach 262K context. It is not tuned for speed.
 |---|---|
 | Single stream decode | 8.5–9.0 tok/s |
 | Time to first token | ~0.5–0.9 s short prompt, ~10 s at 4K tokens, ~39 s at 15K, ~12.5 min at 257K |
-| Context | 262,144 tokens, 1 request at a time; 268,580 tokens of KV cache |
-| Memory per Spark | 100.4 GiB weights; 2.6 GiB free on the first node at the lowest point, 3.3 GiB or more on the others |
+| Context | 262,144 tokens, up to 32 parallel requests; 268,580 tokens of KV cache |
+| Memory per Spark | 100.4 GiB weights; 2.2 GiB free on the first node at the lowest point, 3.3 GiB or more on the others |
 | Startup | ~6 minutes |
+
+Parallel requests, with ~510-token prompts and 256 tokens of output, all started together:
+
+| Users | Per user, 262K | Total, 262K | First token, 262K | Per user, 16K option | Total, 16K option |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 8.6 tok/s | 8.2 tok/s | 1.6 s | 10.2 tok/s | 9.8 tok/s |
+| 2 | 8.0 | 14.9 | 2.4 s | 8.8 | 16.6 |
+| 4 | 6.8 | 24.7 | 3.8 s | 6.9 | 25.9 |
+| 8 | 4.6 | 33.1 | 6.4 s | 5.1 | 37.9 |
+| 16 | 2.8 | 39.7 | 11.4 s | 3.5 | 50.3 |
+| 32 | 2.0 | 53.3 | 21.8 s | 2.5 | 69.5 |
+
+Per user is the mean decode speed after the first token. Total is all output tokens over the whole run, including the time spent reading prompts. All requests share one KV cache.
 
 Checked with short math, code and tool-call prompts, and with 3 facts hidden in 4K, 16K, 60K and 257K-token
 prompts (all found). No quality benchmark has been run. Images, video and speculative decoding (MTP) are off.
-For short prompts, the header of the recipe lists options for a 16K-context setup that is faster (9.8 tok/s, ~615 tok/s prompt processing) and serves 2 requests at once.
+For short prompts, the header of the recipe lists options for a 16K-context setup that is faster (~10 tok/s, ~615 tok/s prompt processing).
 
 **Setup:**
 
