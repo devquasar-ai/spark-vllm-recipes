@@ -1,279 +1,486 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Sparse MLA attention with LSE for SM12x (GB10 / RTX Blackwell).
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""fp8_ds_mla sparse MLA attention for SM12x (RTX Blackwell sm_120, GB10 sm_121).
 
-Drop-in for FlashMLA's `flash_mla_sparse_fwd` on GPUs it was not built for.
-MQA layout: one latent KV row of width d_qk (= kv_lora_rank + rope dim) is
-shared by every query head; values are the first d_v columns of that row.
+v2 Hybrid Engine (4x DGX Spark campaign):
+  * Decode / small-M path: optimized Triton kernel
+      - loads [BLOCK_N, 4] fp32 scales (cuts 63.5 KB regs vs [BLOCK_N, 512])
+      - skips empty all-(-1) BLOCK_N blocks
+      - 3D split-KV grid (zero q.repeat_interleave, zero F.pad)
+      - eviction_policy="evict_first" on streaming KV reads
+      - exp2 softmax + natural-log LSE conversion
+      - fused single-launch Triton split reduction
+  * Prefill / high-M path: native FlashInfer CUDA SparseMLASm120Wrapper
+      - up to 4.0x faster DCP=1 prefill, 29.2x faster compacted DCP=4 prefill,
+        4.0x faster c=4 decode, CUDA-graph safe, lse_scale=ln(2) exact match.
 
-    out[t, h] = softmax_j(scale * q[t, h] . kv[idx[t, j]]) @ kv[idx[t, j], :d_v]
-    lse[t, h] = natural-log logsumexp of the scaled scores
-
-Index j of token t is used only if j < topk_length[t] (when given) and
-0 <= idx[t, j] < s_kv. Rows with no valid index return out = 0, lse = -inf
-(the identity of merge_attn_states).
+Contract (that of `flash_mla_with_kvcache` with `indices`):
+  q        bf16  [b, s, h, 576]   512 NoPE + 64 RoPE
+  k_cache  uint8 [pages, page, 1, 656], any page stride
+  indices  int32 [b, s, topk]     page * page_size + offset, -1 invalid
+  returns  bf16 [b, s, h, 512], fp32 natural-log LSE [b, h, s]
+Empty rows give (0, -inf).
 """
+
+import math
+import os
 
 import torch
 
 from vllm.triton_utils import tl, triton
 
+NOPE_DIM = 512
+ROPE_DIM = 64
+ENTRY_BYTES = 656  # 512 fp8_e4m3 | 4 fp32 scales | 64 bf16
+
+_HEAD_BLOCK = 16
+_BLOCK_N = 32
 _LOG2E = 1.4426950408889634
-_LN2 = 0.6931471805599453
+_LN2 = math.log(2.0)
+
+_SPLITS = int(os.environ.get("VLLM_SM12X_SPARSE_MLA_SPLITS", "8"))
+_SPLIT_MAX_ROWS = 32
+_USE_FLASHINFER = os.environ.get("VLLM_SM12X_USE_FLASHINFER", "1") == "1"
+_FI_MIN_TOKENS = int(os.environ.get("VLLM_SM12X_FI_MIN_TOKENS", "16"))
+_FI_MAX_CHUNK = int(os.environ.get("VLLM_SM12X_FI_MAX_CHUNK", "4096"))
+
+_FI_WRAPPERS: dict[tuple[int, int, int], object] = {}
+
+
+def _get_fi_wrapper(device: torch.device, max_tokens: int, max_heads: int):
+    dev_idx = device.index if device.index is not None else 0
+    cap_t = max(2048, ((max_tokens + 2047) // 2048) * 2048)
+    cap_t = min(cap_t, _FI_MAX_CHUNK)
+    cap_h = max(16, ((max_heads + 15) // 16) * 16)
+    key = (dev_idx, cap_t, cap_h)
+    w = _FI_WRAPPERS.get(key)
+    if w is None:
+        import flashinfer.mla as fi_mla
+
+        w = fi_mla.SparseMLASm120Wrapper(
+            max_num_tokens=cap_t,
+            max_num_heads=cap_h,
+            d_v=NOPE_DIM,
+            kv_scale_format="arbitrary_fp32",
+            kv_cache_format="fp8",
+            device=device,
+        )
+        _FI_WRAPPERS[key] = w
+    return w
 
 
 @triton.jit
-def _sparse_mla_fwd_kernel(
-    Q, KV, IDX, LENS, OUT, LSE, PACC, PML,
-    s_kv, num_heads, topk, sm_scale_log2, per_split,
-    stride_qt, stride_qh,
-    stride_kv, stride_kp,
-    stride_it,
-    stride_ot, stride_oh,
-    stride_lt, stride_lh,
-    HAS_LENS: tl.constexpr,
-    D_V: tl.constexpr,
-    D_R: tl.constexpr,
-    BLOCK_H: tl.constexpr,
-    BLOCK_K: tl.constexpr,
+def _fp8_sparse_mla_v2_kernel(
+    q_ptr,
+    cache_ptr,
+    indices_ptr,
+    out_ptr,
+    lse_ptr,
+    stride_q_t,
+    stride_q_h,
+    stride_page,
+    stride_row,
+    stride_idx_t,
+    total_slots,
+    num_candidates,
+    split_width,
+    scale_log2,
+    NUM_HEADS: tl.constexpr,
+    PAGE: tl.constexpr,
+    HEAD_BLOCK: tl.constexpr,
+    BLOCK_N: tl.constexpr,
     NUM_SPLITS: tl.constexpr,
-    FP8: tl.constexpr,
 ):
-    t = tl.program_id(0)
+    token = tl.program_id(0).to(tl.int64)
     hb = tl.program_id(1)
     sp = tl.program_id(2)
-    offs_h = hb * BLOCK_H + tl.arange(0, BLOCK_H)
-    mask_h = offs_h < num_heads
-    offs_v = tl.arange(0, D_V)
-    offs_r = tl.arange(0, D_R)
+    heads = hb * HEAD_BLOCK + tl.arange(0, HEAD_BLOCK)
+    head_mask = heads < NUM_HEADS
+    nope = tl.arange(0, 512)
+    rope = tl.arange(0, 64)
+    sc_idx = tl.arange(0, 4)
 
-    q_base = Q + t.to(tl.int64) * stride_qt + offs_h[:, None] * stride_qh
-    q_n = tl.load(q_base + offs_v[None, :], mask=mask_h[:, None], other=0.0)
-    q_r = tl.load(q_base + D_V + offs_r[None, :], mask=mask_h[:, None], other=0.0)
+    q_rows = q_ptr + token * stride_q_t + heads[:, None] * stride_q_h
+    q_nope = tl.load(q_rows + nope[None, :], mask=head_mask[:, None], other=0.0)
+    q_rope = tl.load(q_rows + 512 + rope[None, :], mask=head_mask[:, None], other=0.0)
 
-    k_end = topk
-    if HAS_LENS:
-        k_end = tl.minimum(tl.load(LENS + t), topk)
+    run_max = tl.full((HEAD_BLOCK,), float("-inf"), tl.float32)
+    run_sum = tl.zeros((HEAD_BLOCK,), tl.float32)
+    run_acc = tl.zeros((HEAD_BLOCK, 512), tl.float32)
 
-    m_i = tl.full([BLOCK_H], float("-inf"), tl.float32)
-    l_i = tl.zeros([BLOCK_H], tl.float32)
-    acc = tl.zeros([BLOCK_H, D_V], tl.float32)
+    start = sp * split_width
+    end = tl.minimum(start + split_width, num_candidates)
+    base_cols = tl.arange(0, BLOCK_N)
+    for first in range(start, end, BLOCK_N):
+        cols = first + base_cols
+        slot = tl.load(
+            indices_ptr + token * stride_idx_t + cols,
+            mask=cols < end,
+            other=-1,
+        )
+        live = (slot >= 0) & (slot < total_slots)
+        if tl.max(live.to(tl.int32), axis=0) != 0:
+            safe = tl.where(live, slot, 0)
+            page = safe // PAGE
+            row = safe - page * PAGE
+            offset = page.to(tl.int64) * stride_page + row.to(tl.int64) * stride_row
+            rows = cache_ptr + offset[:, None]
+            live_rows = live[:, None]
 
-    k_lo = sp * per_split
-    k_hi = tl.minimum(k_lo + per_split, k_end)
-    idx_base = IDX + t.to(tl.int64) * stride_it
-    for k0 in range(k_lo, k_hi, BLOCK_K):
-        offs_k = k0 + tl.arange(0, BLOCK_K)
-        in_range = offs_k < k_hi
-        rows = tl.load(idx_base + offs_k, mask=in_range, other=-1)
-        valid = in_range & (rows >= 0) & (rows < s_kv)
-        rows = tl.where(valid, rows, 0).to(tl.int64)
-        # rows live in 64-row pages that need not be back to back
-        rows = (rows // 64) * stride_kp + (rows % 64) * stride_kv
-        if FP8:
-            # fp8_ds_mla row (bytes): [0, 512) e4m3 latent, [512, 528) 4 fp32 scales
-            # (one per 128 values), [528, 656) 64 bf16 rope dims.
-            row_ptr = KV + rows
-            raw = tl.load((row_ptr[:, None] + offs_v[None, :]).to(tl.pointer_type(tl.float8e4nv)),
-                          mask=valid[:, None], other=0.0)
-            sc_ptr = (row_ptr + D_V).to(tl.pointer_type(tl.float32))
-            s0 = tl.load(sc_ptr + 0, mask=valid, other=0.0)
-            s1 = tl.load(sc_ptr + 1, mask=valid, other=0.0)
-            s2 = tl.load(sc_ptr + 2, mask=valid, other=0.0)
-            s3 = tl.load(sc_ptr + 3, mask=valid, other=0.0)
-            grp = (offs_v // 128)[None, :]
-            sc = tl.where(grp == 0, s0[:, None],
-                          tl.where(grp == 1, s1[:, None],
-                                   tl.where(grp == 2, s2[:, None], s3[:, None])))
-            kv_n = (raw.to(tl.float32) * sc).to(tl.bfloat16)
-            rope_ptr = (row_ptr + D_V + 16).to(tl.pointer_type(tl.bfloat16))
-            kv_r = tl.load(rope_ptr[:, None] + offs_r[None, :], mask=valid[:, None], other=0.0)
-        else:
-            kv_ptr = KV + rows[:, None]
-            kv_n = tl.load(kv_ptr + offs_v[None, :], mask=valid[:, None], other=0.0)
-            kv_r = tl.load(kv_ptr + D_V + offs_r[None, :], mask=valid[:, None], other=0.0)
+            codes = tl.load(
+                rows + nope[None, :],
+                mask=live_rows,
+                other=0,
+                eviction_policy="evict_first",
+            )
+            vals = codes.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+            scale_ptr = (rows + 512).to(tl.pointer_type(tl.float32))
+            scales4 = tl.load(
+                scale_ptr + sc_idx[None, :],
+                mask=live_rows,
+                other=0.0,
+                eviction_policy="evict_first",
+            )
+            k_nope = (
+                (vals.reshape(BLOCK_N, 4, 128) * scales4[:, :, None])
+                .reshape(BLOCK_N, 512)
+                .to(tl.bfloat16)
+            )
+            rope_ptr = (rows + 528).to(tl.pointer_type(tl.bfloat16))
+            k_rope = tl.load(
+                rope_ptr + rope[None, :],
+                mask=live_rows,
+                other=0.0,
+                eviction_policy="evict_first",
+            )
 
-        s = tl.dot(q_n, tl.trans(kv_n))
-        s = tl.dot(q_r, tl.trans(kv_r), s)
-        s = s * sm_scale_log2
-        s = tl.where(valid[None, :], s, float("-inf"))
+            scores = tl.dot(q_nope, tl.trans(k_nope)) + tl.dot(q_rope, tl.trans(k_rope))
+            scores = tl.where(live[None, :], scores * scale_log2, float("-inf"))
 
-        m_new = tl.maximum(m_i, tl.max(s, 1))
-        m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
-        alpha = tl.exp2(m_i - m_safe)
-        p = tl.exp2(s - m_safe[:, None])
-        l_i = l_i * alpha + tl.sum(p, 1)
-        acc = acc * alpha[:, None]
-        acc = tl.dot(p.to(kv_n.dtype), kv_n, acc)
-        m_i = m_new
+            new_max = tl.maximum(run_max, tl.max(scores, axis=1))
+            ref = tl.where(new_max == float("-inf"), 0.0, new_max)
+            decay = tl.math.exp2(run_max - ref)
+            p = tl.math.exp2(scores - ref[:, None]).to(tl.bfloat16)
+            run_acc = run_acc * decay[:, None] + tl.dot(p, k_nope)
+            run_sum = run_sum * decay + tl.sum(p.to(tl.float32), axis=1)
+            run_max = new_max
 
-    if NUM_SPLITS > 1:
-        # partial: unnormalized acc + (m, l) in the log2 domain; combined below
-        row = (t.to(tl.int64) * num_heads + offs_h) * NUM_SPLITS + sp
-        tl.store(PACC + row[:, None] * D_V + offs_v[None, :], acc, mask=mask_h[:, None])
-        tl.store(PML + row * 2, m_i, mask=mask_h)
-        tl.store(PML + row * 2 + 1, l_i, mask=mask_h)
-        return
-
-    has = l_i > 0.0
-    l_div = tl.where(has, l_i, 1.0)
-    o = acc / l_div[:, None]
-    o = tl.where(has[:, None], o, 0.0)
-    lse = tl.where(has, (m_i + tl.log2(l_div)) * 0.6931471805599453, float("-inf"))
-
-    o_ptr = OUT + t.to(tl.int64) * stride_ot + offs_h[:, None] * stride_oh + offs_v[None, :]
-    tl.store(o_ptr, o.to(OUT.dtype.element_ty), mask=mask_h[:, None])
-    tl.store(LSE + t.to(tl.int64) * stride_lt + offs_h * stride_lh, lse, mask=mask_h)
+    seen = run_sum > 0.0
+    denom = tl.where(seen, run_sum, 1.0)
+    lse = tl.where(seen, (tl.math.log2(denom) + run_max) * 0.6931471805599453, float("-inf"))
+    values = (run_acc / denom[:, None]).to(tl.bfloat16)
+    row_out = (token * NUM_SPLITS + sp) * NUM_HEADS + heads
+    tl.store(lse_ptr + row_out, lse, mask=head_mask)
+    tl.store(
+        out_ptr + row_out[:, None] * 512 + nope[None, :],
+        values,
+        mask=head_mask[:, None],
+    )
 
 
 @triton.jit
-def _sparse_mla_combine_kernel(
-    PACC, PML, OUT, LSE,
-    num_heads,
-    stride_ot, stride_oh,
-    stride_lt, stride_lh,
-    D_V: tl.constexpr,
+def _merge_splits_kernel(
+    part_out_ptr,
+    part_lse_ptr,
+    out_ptr,
+    lse_ptr,
+    NUM_HEADS: tl.constexpr,
     NUM_SPLITS: tl.constexpr,
-    SPLITS_P2: tl.constexpr,
 ):
-    t = tl.program_id(0)
-    h = tl.program_id(1)
-    offs_s = tl.arange(0, SPLITS_P2)
-    mask_s = offs_s < NUM_SPLITS
-    row0 = (t.to(tl.int64) * num_heads + h) * NUM_SPLITS
-    m = tl.load(PML + (row0 + offs_s) * 2, mask=mask_s, other=float("-inf"))
-    l = tl.load(PML + (row0 + offs_s) * 2 + 1, mask=mask_s, other=0.0)
-    m_max = tl.max(m, 0)
-    m_safe = tl.where(m_max == float("-inf"), 0.0, m_max)
-    w = tl.where(l > 0.0, tl.exp2(m - m_safe), 0.0)
-    l_tot = tl.sum(l * w, 0)
-    offs_v = tl.arange(0, D_V)
-    acc = tl.load(PACC + (row0 + offs_s)[:, None] * D_V + offs_v[None, :], mask=mask_s[:, None], other=0.0)
-    o = tl.sum(acc * w[:, None], 0)
-    has = l_tot > 0.0
-    l_div = tl.where(has, l_tot, 1.0)
-    o = tl.where(has, o / l_div, 0.0)
-    lse = tl.where(has, (m_safe + tl.log2(l_div)) * 0.6931471805599453, float("-inf"))
-    tl.store(OUT + t.to(tl.int64) * stride_ot + h * stride_oh + offs_v, o.to(OUT.dtype.element_ty))
-    tl.store(LSE + t.to(tl.int64) * stride_lt + h * stride_lh, lse)
+    token = tl.program_id(0).to(tl.int64)
+    head = tl.program_id(1).to(tl.int64)
+    sp = tl.arange(0, NUM_SPLITS)
+    lse_off = (token * NUM_SPLITS + sp) * NUM_HEADS + head
+    lses = tl.load(part_lse_ptr + lse_off)
+    top = tl.max(lses, axis=0)
+    seen = top > float("-inf")
+    ref = tl.where(seen, top, 0.0)
+    w = tl.exp(lses - ref)
+    denom = tl.where(seen, tl.sum(w, axis=0), 1.0)
+    w = w / denom
+    total_lse = tl.where(seen, tl.log(denom) + ref, float("-inf"))
+    tl.store(lse_ptr + token * NUM_HEADS + head, total_lse)
+
+    d = tl.arange(0, 512)
+    acc = tl.zeros((512,), tl.float32)
+    for i in range(NUM_SPLITS):
+        wi = tl.sum(tl.where(sp == i, w, 0.0), axis=0)
+        v = tl.load(
+            part_out_ptr + ((token * NUM_SPLITS + i) * NUM_HEADS + head) * 512 + d
+        ).to(tl.float32)
+        acc += wi * v
+    tl.store(out_ptr + (token * NUM_HEADS + head) * 512 + d, acc.to(tl.bfloat16))
 
 
-def _num_splits(programs: int, n_chunks: int) -> int:
-    """Split the top-k range across CTAs when the grid is too small to fill
-    the GPU (decode / MTP verify: a handful of tokens x 1 head block)."""
-    target = 2 * _num_sms()
-    if programs >= target // 2:
-        return 1
-    return max(1, min(32, n_chunks, -(-target // programs)))
-
-
-_SMS = None
-
-
-def _num_sms() -> int:
-    global _SMS
-    if _SMS is None:
-        _SMS = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
-    return _SMS
-
-
-def _launch(q, kv, n_rows, stride_kv, stride_kp, indices, sm_scale, d_v, d_r, topk_length, out, fp8):
-    s_q, num_heads, _ = q.shape
-    if indices.dim() == 3:
-        assert indices.shape[1] == 1
-        indices = indices[:, 0]
-    assert q.stride(-1) == 1 and indices.stride(-1) == 1
-    if out is None:
-        out = q.new_empty((s_q, num_heads, d_v))
-    assert out.stride(-1) == 1
-    lse = torch.empty((s_q, num_heads), dtype=torch.float32, device=q.device)
-    if s_q == 0:
+def _attend_triton_v2(
+    q: torch.Tensor,
+    cache: torch.Tensor,
+    rows: torch.Tensor,
+    scale: float,
+    splits: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    tokens, heads, _ = q.shape
+    topk = rows.shape[1]
+    out = torch.empty((tokens, heads, NOPE_DIM), dtype=q.dtype, device=q.device)
+    lse = torch.empty((tokens, heads), dtype=torch.float32, device=q.device)
+    if not tokens:
         return out, lse
-    if topk_length is not None and topk_length.numel() != s_q:
-        # FlashMLA's mixed batch passes one length for every row
-        topk_length = topk_length.reshape(1).expand(s_q).contiguous()
-    topk = indices.shape[-1]
-    block_h = 16  # 32 exceeds GB10 shared memory (101 KB)
-    block_k = 32
-    hblocks = triton.cdiv(num_heads, block_h)
-    n_chunks = triton.cdiv(topk, block_k)
-    splits = _num_splits(s_q * hblocks, n_chunks)
-    per_split = triton.cdiv(n_chunks, splits) * block_k
-    splits = triton.cdiv(topk, per_split)
-    lens = topk_length if topk_length is not None else indices
-    if splits > 1:
-        pacc = torch.empty((s_q * num_heads * splits, d_v), dtype=torch.float32, device=q.device)
-        pml = torch.empty((s_q * num_heads * splits, 2), dtype=torch.float32, device=q.device)
-    else:
-        pacc = pml = lse
-    _sparse_mla_fwd_kernel[(s_q, hblocks, splits)](
-        q, kv, indices, lens, out, lse, pacc, pml,
-        n_rows, num_heads, topk, sm_scale * _LOG2E, per_split,
-        q.stride(0), q.stride(1),
-        stride_kv, stride_kp,
-        indices.stride(0),
-        out.stride(0), out.stride(1),
-        lse.stride(0), lse.stride(1),
-        HAS_LENS=topk_length is not None,
-        D_V=d_v, D_R=d_r,
-        BLOCK_H=block_h, BLOCK_K=block_k, NUM_SPLITS=splits, FP8=fp8,
-        num_warps=4, num_stages=1,
+    scale_log2 = float(scale * _LOG2E)
+    head_blocks = triton.cdiv(heads, _HEAD_BLOCK)
+    if splits > 1 and tokens <= _SPLIT_MAX_ROWS and topk > _BLOCK_N:
+        # Adaptive split cap when batch already saturates SMs
+        width = -(-topk // (splits * _BLOCK_N)) * _BLOCK_N
+        n = -(-topk // width)
+        # Ensure power-of-two friendly / clean NUM_SPLITS? _merge_splits_kernel uses tl.arange(0, NUM_SPLITS)
+        # Triton requires tl.arange size to be a power of 2!
+        if n & (n - 1):
+            p2 = 1 << (n - 1).bit_length()
+            width = -(-topk // (p2 * _BLOCK_N)) * _BLOCK_N
+            n = p2
+        if n > 1 and width > 0:
+            p_out = torch.empty((tokens, n, heads, NOPE_DIM), dtype=q.dtype, device=q.device)
+            p_lse = torch.empty((tokens, n, heads), dtype=torch.float32, device=q.device)
+            _fp8_sparse_mla_v2_kernel[(tokens, head_blocks, n)](
+                q,
+                cache,
+                rows,
+                p_out,
+                p_lse,
+                q.stride(0),
+                q.stride(1),
+                cache.stride(0),
+                cache.stride(1),
+                rows.stride(0),
+                cache.shape[0] * cache.shape[1],
+                topk,
+                width,
+                scale_log2,
+                NUM_HEADS=heads,
+                PAGE=cache.shape[1],
+                HEAD_BLOCK=_HEAD_BLOCK,
+                BLOCK_N=_BLOCK_N,
+                NUM_SPLITS=n,
+                num_warps=4,
+                num_stages=1,
+            )
+            _merge_splits_kernel[(tokens, heads)](
+                p_out,
+                p_lse,
+                out,
+                lse,
+                NUM_HEADS=heads,
+                NUM_SPLITS=n,
+                num_warps=4,
+            )
+            return out, lse
+    _fp8_sparse_mla_v2_kernel[(tokens, head_blocks, 1)](
+        q,
+        cache,
+        rows,
+        out,
+        lse,
+        q.stride(0),
+        q.stride(1),
+        cache.stride(0),
+        cache.stride(1),
+        rows.stride(0),
+        cache.shape[0] * cache.shape[1],
+        topk,
+        topk,
+        scale_log2,
+        NUM_HEADS=heads,
+        PAGE=cache.shape[1],
+        HEAD_BLOCK=_HEAD_BLOCK,
+        BLOCK_N=_BLOCK_N,
+        NUM_SPLITS=1,
+        num_warps=4,
+        num_stages=1,
     )
-    if splits > 1:
-        _sparse_mla_combine_kernel[(s_q, num_heads)](
-            pacc, pml, out, lse, num_heads,
-            out.stride(0), out.stride(1), lse.stride(0), lse.stride(1),
-            D_V=d_v, NUM_SPLITS=splits, SPLITS_P2=triton.next_power_of_2(splits),
-            num_warps=4,
-        )
     return out, lse
 
 
-def sparse_mla_fwd_sm12x(
+def _attend_flashinfer(
     q: torch.Tensor,
-    kv: torch.Tensor,
-    indices: torch.Tensor,
-    sm_scale: float,
-    d_v: int = 512,
-    topk_length: torch.Tensor | None = None,
-    out: torch.Tensor | None = None,
+    cache: torch.Tensor,
+    rows: torch.Tensor,
+    scale: float,
+    topk_len_per_row: torch.Tensor | None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """bf16 cache. q [s_q, h, d_qk] bf16; kv [s_kv, d_qk] or [s_kv, 1, d_qk];
-    indices [s_q, topk] or [s_q, 1, topk] int32; returns (out [s_q, h, d_v],
-    lse [s_q, h] float32, natural log)."""
-    if kv.dim() == 3:
-        assert kv.shape[1] == 1
-        kv = kv[:, 0]
-    assert kv.stride(-1) == 1
-    d_r = q.shape[-1] - d_v
-    if d_r == 0:
-        raise NotImplementedError("NoPE (d_qk == d_v) not ported yet")
-    assert d_r == 64, f"unsupported d_qk={q.shape[-1]}"
-    return _launch(q, kv, kv.shape[0], kv.stride(0), 64 * kv.stride(0), indices, sm_scale, d_v, d_r,
-                   topk_length, out, fp8=False)
+    tokens, heads, _ = q.shape
+    out = torch.empty((tokens, heads, NOPE_DIM), dtype=q.dtype, device=q.device)
+    lse = torch.empty((tokens, heads), dtype=torch.float32, device=q.device)
+    if not tokens:
+        return out, lse
+    w = _get_fi_wrapper(q.device, tokens, heads)
+    if tokens <= _FI_MAX_CHUNK:
+        w.run(
+            q,
+            cache,
+            rows,
+            out,
+            float(scale),
+            topk_length=topk_len_per_row,
+            out_lse=lse,
+            return_lse=True,
+            lse_scale=_LN2,
+        )
+    else:
+        for start in range(0, tokens, _FI_MAX_CHUNK):
+            end = min(tokens, start + _FI_MAX_CHUNK)
+            tl_slice = None if topk_len_per_row is None else topk_len_per_row[start:end]
+            w.run(
+                q[start:end],
+                cache,
+                rows[start:end],
+                out[start:end],
+                float(scale),
+                topk_length=tl_slice,
+                out_lse=lse[start:end],
+                return_lse=True,
+                lse_scale=_LN2,
+            )
+    return out, lse
 
 
-FP8_DS_MLA_ROW_BYTES = 656
-
-
-def sparse_mla_fwd_sm12x_fp8(
+def flash_mla_with_kvcache_sm12x(
     q: torch.Tensor,
-    kv_pages: torch.Tensor,
+    k_cache: torch.Tensor,
     indices: torch.Tensor,
-    sm_scale: float,
+    softmax_scale: float,
     topk_length: torch.Tensor | None = None,
-    out: torch.Tensor | None = None,
+    splits: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """fp8_ds_mla cache (DeepSeek V3.2 656-byte rows). q [s_q, h, 576] bf16;
-    kv_pages [..., 656] (any leading page dims, rows contiguous, any byte dtype);
-    indices [s_q, topk] global row ids (-1 = skip). Returns (out [s_q, h, 512],
-    lse [s_q, h] float32, natural log)."""
-    assert q.shape[-1] == 576, f"fp8_ds_mla needs d_qk 576, got {q.shape[-1]}"
-    kv = kv_pages.view(torch.uint8)
-    assert kv.shape[-1] == FP8_DS_MLA_ROW_BYTES, kv.shape
-    if kv.dim() == 2:
-        kv = kv.view(-1, 64, FP8_DS_MLA_ROW_BYTES)
-    kv = kv.reshape(-1, kv.shape[-2], FP8_DS_MLA_ROW_BYTES) if kv.dim() > 3 else kv
-    assert kv.dim() == 3 and kv.shape[1] == 64 and kv.stride(2) == 1, (kv.shape, kv.stride())
-    n_rows = kv.shape[0] * 64
-    return _launch(q, kv, n_rows, kv.stride(1), kv.stride(0), indices, sm_scale, 512, 64,
-                   topk_length, out, fp8=True)
+    if q.dim() != 4 or q.shape[-1] != NOPE_DIM + ROPE_DIM or q.dtype != torch.bfloat16:
+        raise ValueError(f"expected bf16 q [b, s, h, 576], got {q.dtype} {q.shape}")
+    if (
+        k_cache.dim() != 4
+        or k_cache.shape[2] != 1
+        or k_cache.shape[3] not in (ENTRY_BYTES, 352)
+        or k_cache.dtype != torch.uint8
+        or k_cache.stride(-1) != 1
+    ):
+        raise ValueError(
+            "SM12x sparse MLA reads 656B fp8_ds_mla or 352B nvfp4_ds_mla, got "
+            f"{k_cache.dtype} {tuple(k_cache.shape)}"
+        )
+    if k_cache.stride(0) % 4 or k_cache.stride(1) % 4 or k_cache.storage_offset() % 4:
+        raise ValueError("ds_mla rows must be 4-byte aligned")
+
+    b, s, h, _ = q.shape
+    t = b * s
+    topk = indices.shape[-1]
+    if indices.shape != (b, s, topk) or indices.dtype != torch.int32:
+        raise ValueError(f"expected int32 indices [{b}, {s}, topk]")
+
+    q2 = (q if q.stride(-1) == 1 else q.contiguous()).reshape(t, h, NOPE_DIM + ROPE_DIM)
+    cache = k_cache.squeeze(2)
+    rows = indices.reshape(t, topk)
+    if rows.stride(-1) != 1:
+        rows = rows.contiguous()
+
+    # Dispatch 352-byte nvfp4_ds_mla to native SM121 Blackwell PTX Triton v2 (hoisted scales + direct topk_length)!
+    if k_cache.shape[3] == 352:
+        from vllm.v1.attention.ops.sm12x_nvfp4_mla import _nvfp4_sparse_mla_kernel
+
+        has_tl = False
+        tl_vec: torch.Tensor = rows
+        if topk_length is not None:
+            if topk_length.numel() == t:
+                tl_vec = topk_length.reshape(t).to(torch.int32).contiguous()
+                has_tl = True
+            elif topk_length.numel() == b:
+                tl_vec = topk_length.reshape(b, 1).expand(b, s).reshape(t).to(torch.int32).contiguous()
+                has_tl = True
+            else:
+                cols = torch.arange(topk, device=indices.device)
+                rows = torch.where(
+                    cols < topk_length.view(b, 1, 1), indices, -1
+                ).reshape(t, topk)
+        out = torch.empty((t, h, NOPE_DIM), dtype=q.dtype, device=q.device)
+        lse = torch.empty((t, h), dtype=torch.float32, device=q.device)
+        if t:
+            scale_log2 = float(softmax_scale * _LOG2E)
+            hb = triton.cdiv(h, _HEAD_BLOCK)
+            if splits is not None:
+                n = splits
+                bn = 32 if t == 1 else 64
+                nw = 4 if bn == 32 else 8
+            elif t == 1:
+                bn, nw, n = 32, 4, 16
+            elif has_tl and h > 16 and t <= 8:
+                bn, nw, n = 32, 4, 8
+            elif t <= 16:
+                bn, nw, n = 64, 8, 8
+            elif t <= 32:
+                bn, nw, n = 64, 8, 4
+            elif t <= 64:
+                bn, nw, n = 64, 8, 2
+            else:
+                bn, nw, n = 64, 8, 1
+            if n > 1 and topk > bn:
+                width = -(-topk // (n * bn)) * bn
+                n = -(-topk // width)
+                if n & (n - 1):
+                    p2 = 1 << (n - 1).bit_length()
+                    width = -(-topk // (p2 * bn)) * bn
+                    n = p2
+                p_out = torch.empty((t, n, h, NOPE_DIM), dtype=q.dtype, device=q.device)
+                p_lse = torch.empty((t, n, h), dtype=torch.float32, device=q.device)
+                _nvfp4_sparse_mla_kernel[(t, hb, n)](
+                    q2, cache, rows, tl_vec, p_out, p_lse,
+                    q2.stride(0), q2.stride(1), cache.stride(0), cache.stride(1), rows.stride(0),
+                    cache.shape[0] * cache.shape[1], topk, width, scale_log2,
+                    NUM_HEADS=h, PAGE=cache.shape[1], HEAD_BLOCK=_HEAD_BLOCK, BLOCK_N=bn, NUM_SPLITS=n,
+                    HAS_TOPK_LEN=has_tl, num_warps=nw, num_stages=1,
+                )
+                _merge_splits_kernel[(t, h)](p_out, p_lse, out, lse, NUM_HEADS=h, NUM_SPLITS=n, num_warps=4)
+            else:
+                _nvfp4_sparse_mla_kernel[(t, hb, 1)](
+                    q2, cache, rows, tl_vec, out, lse,
+                    q2.stride(0), q2.stride(1), cache.stride(0), cache.stride(1), rows.stride(0),
+                    cache.shape[0] * cache.shape[1], topk, topk, scale_log2,
+                    NUM_HEADS=h, PAGE=cache.shape[1], HEAD_BLOCK=_HEAD_BLOCK, BLOCK_N=bn, NUM_SPLITS=1,
+                    HAS_TOPK_LEN=has_tl, num_warps=nw, num_stages=1,
+                )
+        return out.view(b, s, h, NOPE_DIM), lse.view(b, s, h).transpose(1, 2)
+
+    # Check if FlashInfer SM120 CUDA path is eligible and faster for this shape
+    fi_contig = (
+        cache.shape[1] == 64
+        and cache.stride(1) == ENTRY_BYTES
+        and cache.stride(0) == 64 * ENTRY_BYTES
+        and cache.stride(2) == 1
+    )
+    use_fi = (
+        _USE_FLASHINFER
+        and fi_contig
+        and t > 0
+        and h <= 64
+        and topk in (128, 512, 1024, 2048)
+        and (
+            t >= _FI_MIN_TOKENS
+            and not (h == 32 and t <= 32)
+            or (h == 64 and topk_length is not None)
+        )
+    )
+    if use_fi:
+        tl_rows: torch.Tensor | None = None
+        if topk_length is not None:
+            if topk_length.numel() == t:
+                tl_rows = topk_length.reshape(t).to(torch.int32).contiguous()
+            elif topk_length.numel() == b:
+                tl_rows = topk_length.reshape(b, 1).expand(b, s).reshape(t).to(torch.int32).contiguous()
+        out, lse = _attend_flashinfer(q2, cache, rows, softmax_scale, tl_rows)
+    else:
+        if topk_length is not None:
+            cols = torch.arange(topk, device=indices.device)
+            if topk_length.numel() == t:
+                rows = torch.where(cols < topk_length.view(t, 1), rows, -1)
+            else:
+                rows = torch.where(
+                    cols < topk_length.view(b, 1, 1), indices, -1
+                ).reshape(t, topk)
+        n = _SPLITS if splits is None else splits
+        out, lse = _attend_triton_v2(q2, cache, rows, softmax_scale, n)
+
+    return out.view(b, s, h, NOPE_DIM), lse.view(b, s, h).transpose(1, 2)

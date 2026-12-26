@@ -5,9 +5,8 @@
 Exact-string edits of the installed vLLM package. All anchors are checked before
 anything is written, so a different vLLM build fails cleanly. Safe to run twice.
 
-Edits marked (NetEagle) are adapted from https://github.com/TheNetEagle/glm54-gb10,
-and the guards marked (Tech2wild) from
-https://github.com/tonyd2wild/glm-5.4-int4-int8mix-4x-dgx-spark (both Apache-2.0).
+Edits marked (Tech2wild) are adapted from
+https://github.com/tonyd2wild/glm-5.4-int4-int8mix-4x-dgx-spark (Apache-2.0).
 """
 import importlib.util
 import pathlib
@@ -28,78 +27,139 @@ else:
 
 FLASHMLA = "v1/attention/backends/mla/flashmla_sparse.py"
 EDITS = {
+    # (Tech2wild) Route the backend's quantized KV paths to the SM12x kernels, for
+    # fp8_ds_mla and nvfp4_ds_mla KV, with or without decode context parallelism.
     FLASHMLA: [
-        # (NetEagle) register the backend on compute capability 12.x
+        # FlashMLA's extension is only compiled for SM90/SM100, so a build for 12.x
+        # alone has no get_mla_metadata. The SM12x kernels do not use the schedule.
+        (
+            "logger = init_logger(__name__)\n",
+            "logger = init_logger(__name__)\n\n\n"
+            "def _is_sm12x() -> bool:\n"
+            f"    return current_platform.is_cuda() and {SM12X}\n\n\n"
+            "if _is_sm12x():\n\n"
+            "    def get_mla_metadata(*_args, **_kwargs):  # type: ignore[no-redef]\n"
+            "        return None, None\n",
+        ),
+        (
+            "    padded_heads = FlashMLASparseImpl._compute_fp8_decode_padded_heads(num_heads)\n",
+            "    padded_heads = FlashMLASparseImpl._compute_fp8_decode_padded_heads(num_heads)\n"
+            "    if _is_sm12x():\n"
+            "        padded_heads = max(padded_heads, 64)\n",
+        ),
+        # Never switch to the bf16 prefill kernel, nor reserve its large workspace
+        (
+            "        num_heads < MIN_HEADS_FOR_BF16_PREFILL\n        and not use_hisparse\n",
+            "        (num_heads < MIN_HEADS_FOR_BF16_PREFILL or _is_sm12x())\n"
+            "        and not use_hisparse\n",
+        ),
         (
             "        return capability.major in [9, 10]\n",
             "        return capability.major in [9, 10, 12]\n",
         ),
-        # FlashMLA's extension is only compiled for SM90/SM100, so a build for 12.x
-        # alone has no get_mla_metadata. The Triton kernel does not use the schedule.
         (
-            "logger = init_logger(__name__)\n",
-            "logger = init_logger(__name__)\n\n"
-            f"if current_platform.is_cuda() and {SM12X}:\n\n"
-            "    def get_mla_metadata(*_args, **_kwargs):  # type: ignore[no-redef]\n"
-            "        return None, None\n",
-        ),
-        # (NetEagle) bf16 KV
-        (
-            "        num_tokens = q.shape[0]\n"
-            "        if kv_c_and_k_pe_cache.dim() == 3:\n",
-            "        num_tokens = q.shape[0]\n"
-            f"        if {SM12X}:\n"
-            "            from vllm.v1.attention.ops.sm12x_sparse_mla import (\n"
-            "                sparse_mla_fwd_sm12x,\n"
-            "            )\n\n"
-            "            if kv_c_and_k_pe_cache.dim() == 3:\n"
-            "                kv_c_and_k_pe_cache, _ = flat_kv_row_view(\n"
-            "                    kv_c_and_k_pe_cache, kv_c_and_k_pe_cache.shape[1]\n"
-            "                )\n"
-            "            kv2 = kv_c_and_k_pe_cache.reshape(\n"
-            "                -1, kv_c_and_k_pe_cache.shape[-1]\n"
-            "            )\n"
-            "            if actual_num_heads is None:\n"
-            "                actual_num_heads = q.shape[1]\n"
-            "            o_act = None if out is None else out[:, :actual_num_heads]\n"
-            "            if o_act is not None and o_act.stride(-1) != 1:\n"
-            "                o_act = None\n"
-            "            o, lse = sparse_mla_fwd_sm12x(\n"
-            "                q[:, :actual_num_heads],\n"
-            "                kv2,\n"
-            "                topk_indices.reshape(num_tokens, -1),\n"
-            "                self.softmax_scale,\n"
-            "                d_v=self.kv_lora_rank,\n"
-            "                topk_length=topk_length,\n"
-            "                out=o_act,\n"
-            "            )\n"
-            "            if out is not None and o_act is None:\n"
-            "                out[:, :actual_num_heads].copy_(o)\n"
-            "                o = out[:, :actual_num_heads]\n"
-            "            return o, lse\n"
-            "        if kv_c_and_k_pe_cache.dim() == 3:\n",
-        ),
-        # (NetEagle) fp8_ds_mla KV
-        (
-            "        # q shape: (batch, seq_len, num_heads, head_dim)\n",
-            f"        if {SM12X}:\n"
-            "            from vllm.v1.attention.ops.sm12x_sparse_mla import (\n"
-            "                sparse_mla_fwd_sm12x_fp8,\n"
-            "            )\n\n"
-            "            # Decodes arrive as (B, S, H, D), banks as (1, T, H, D).\n"
-            "            b, t, h, d = q.shape\n"
-            "            out, lse = sparse_mla_fwd_sm12x_fp8(\n"
-            "                q.reshape(b * t, h, d),\n"
-            "                kv_c_and_k_pe_cache,\n"
-            "                topk_indices.reshape(b * t, -1),\n"
-            "                self.softmax_scale,\n"
-            "                topk_length=topk_length,\n"
-            "            )\n"
+            '        if kv_cache_dtype == "nvfp4_ds_mla" and device_capability.major != 10:\n',
+            "        if device_capability.major == 12 and kv_cache_dtype not in (\n"
+            '            "fp8_ds_mla",\n            "fp8",\n            "nvfp4_ds_mla",\n        ):\n'
             "            return (\n"
-            "                out.view(b, t, h, -1),\n"
-            "                lse.view(b, t, h).transpose(1, 2),\n"
+            '                "FLASHMLA_SPARSE on SM12x supports fp8_ds_mla or nvfp4_ds_mla "\n'
+            '                f"KV, got {kv_cache_dtype}"\n'
             "            )\n"
-            "        # q shape: (batch, seq_len, num_heads, head_dim)\n",
+            '        if kv_cache_dtype == "nvfp4_ds_mla" and device_capability.major not in (\n'
+            "            10,\n            12,\n        ):\n",
+        ),
+        (
+            "        return 64 if num_heads <= 64 else 128\n",
+            "        if _is_sm12x():\n            return num_heads\n"
+            "        return 64 if num_heads <= 64 else 128\n",
+        ),
+        (
+            "        self.fp8_supports_topk_length = current_platform.is_device_capability_family(\n"
+            "            100\n        )\n",
+            "        self.fp8_supports_topk_length = (\n"
+            "            current_platform.is_device_capability_family(100) or _is_sm12x()\n"
+            "        )\n",
+        ),
+        (
+            "        num_splits = 1 + max(1, num_compute_units() // chunk)\n",
+            "        num_splits = 1 + max(1, num_compute_units() // chunk)\n"
+            "        if _is_sm12x():\n            num_splits = 0  # accumulates in registers\n",
+        ),
+        (
+            "                and topk_indices.shape[0] >= MIN_TOKENS_FOR_DCP_TOPK_LENGTH\n",
+            "                and (\n                    _is_sm12x()\n"
+            "                    or topk_indices.shape[0] >= MIN_TOKENS_FOR_DCP_TOPK_LENGTH\n"
+            "                )\n",
+        ),
+        (
+            "                topk_length = valid_counts.max().to(torch.int32).view(1)\n",
+            "                topk_length = (\n"
+            "                    valid_counts.to(torch.int32).contiguous()  # one per row\n"
+            "                    if _is_sm12x()\n"
+            "                    else valid_counts.max().to(torch.int32).view(1)\n"
+            "                )\n",
+        ),
+        # The kernels return (0, -inf) for empty rows themselves
+        (
+            "        neutralize_dcp_empty_rows_(out, lse, topk_indices)\n",
+            "        if not _is_sm12x():\n"
+            "            neutralize_dcp_empty_rows_(out, lse, topk_indices)\n",
+        ),
+        (
+            "    def _fp8_flash_mla_kernel(\n        self,\n",
+            "    def do_kv_cache_update(\n"
+            "        self,\n        kv_c_normed,\n        k_pe,\n        kv_cache,\n"
+            "        slot_mapping,\n        kv_cache_dtype,\n        *args,\n        **kwargs,\n"
+            "    ) -> None:\n"
+            '        if not (kv_cache_dtype == "nvfp4_ds_mla" and _is_sm12x()):\n'
+            "            super().do_kv_cache_update(\n"
+            "                kv_c_normed,\n                k_pe,\n                kv_cache,\n"
+            "                slot_mapping,\n                kv_cache_dtype,\n                *args,\n"
+            "                **kwargs,\n            )\n"
+            "        elif kv_cache.numel():\n"
+            "            from vllm.v1.attention.ops.sm12x_nvfp4_mla import (\n"
+            "                triton_store_nvfp4_ds_mla,\n            )\n\n"
+            "            triton_store_nvfp4_ds_mla(\n"
+            "                kv_c_normed,\n"
+            "                k_pe.squeeze(1) if k_pe.dim() == 3 else k_pe,\n"
+            "                kv_cache,\n                slot_mapping.flatten(),\n            )\n\n"
+            "    def _fp8_flash_mla_kernel(\n        self,\n",
+        ),
+        (
+            "        # q shape: (batch, seq_len, num_heads, head_dim)\n"
+            "        actual_num_heads = q.size(2)\n",
+            "        # q shape: (batch, seq_len, num_heads, head_dim)\n"
+            "        actual_num_heads = q.size(2)\n"
+            "        if _is_sm12x():\n"
+            "            from vllm.v1.attention.ops.sm12x_sparse_mla import (\n"
+            "                flash_mla_with_kvcache_sm12x,\n            )\n\n"
+            "            if topk_length is not None and topk_length.numel() not in (\n"
+            "                1,\n                q.shape[0] * q.shape[1],\n            ):\n"
+            '                raise NotImplementedError("max_num_batched_tokens > 8192 with DCP")\n'
+            "            return flash_mla_with_kvcache_sm12x(\n"
+            "                q=q,\n"
+            "                k_cache=kv_c_and_k_pe_cache.view(torch.uint8).unsqueeze(-2),\n"
+            "                indices=topk_indices,\n"
+            "                softmax_scale=self.softmax_scale,\n"
+            "                topk_length=topk_length,\n            )\n",
+        ),
+        (
+            "        num_tokens = q.shape[0]\n        if kv_c_and_k_pe_cache.dim() == 3:\n",
+            "        if _is_sm12x():\n"
+            '            raise NotImplementedError("no bf16 KV kernel on SM12x; use fp8_ds_mla")\n'
+            "        num_tokens = q.shape[0]\n        if kv_c_and_k_pe_cache.dim() == 3:\n",
+        ),
+    ],
+    # The indexer's K workspace is reserved for 8 * factor full-length requests
+    # (0.8 GiB at 393K). On a Spark that memory comes out of the KV cache, and the
+    # chunker runs requests that do not fit together one after another anyway.
+    "v1/attention/backends/mla/indexer.py": [
+        (
+            "    return max_model_len * (576 * 2 // 132) * factor\n",
+            "    if current_platform.is_cuda() and "
+            f"{SM12X}:\n"
+            "        return max_model_len\n"
+            "    return max_model_len * (576 * 2 // 132) * factor\n",
         ),
     ],
     # Per-layer recipes are keyed by checkpoint layer, modules by loop slot. Without the
@@ -233,8 +293,8 @@ for rel, edits in EDITS.items():
         text = text.replace(old, new)
     pending[path] = text.rstrip("\n") + f"\n{MARK}\n"
 
-kernel = pathlib.Path(__file__).resolve().parent / "sm12x_sparse_mla.py"
-shutil.copy(kernel, root / "v1/attention/ops/sm12x_sparse_mla.py")
+for kernel in ("sm12x_sparse_mla.py", "sm12x_nvfp4_mla.py"):
+    shutil.copy(pathlib.Path(__file__).resolve().parent / kernel, root / "v1/attention/ops" / kernel)
 for path, text in pending.items():
     compile(text, str(path), "exec")
     path.write_text(text)
