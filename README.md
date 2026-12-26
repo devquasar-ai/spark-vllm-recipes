@@ -11,6 +11,8 @@ on real hardware; its header documents why it's configured the way it is.
 | Recipe | Model | Hardware | Notes |
 |---|---|---|---|
 | [`2x-spark-pair/qwen4-35b-a3b-nvfp4-tp2.yaml`](recipes/2x-spark-pair/qwen4-35b-a3b-nvfp4-tp2.yaml) | [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | 2x DGX Spark, direct 200G cable | TP=2, NVFP4 KV cache, MTP k=3, 1M context, ~50–54 tok/s |
+| [`2x-spark-pair/intellect-4-nvfp4-tp2.yaml`](recipes/2x-spark-pair/intellect-4-nvfp4-tp2.yaml) | [DevQuasar/PrimeIntellect.INTELLECT-4-NVFP4](https://huggingface.co/DevQuasar/PrimeIntellect.INTELLECT-4-NVFP4) | 2x DGX Spark, direct 200G cable | TP=2, MTP k=2, 1M context, prebuilt vLLM image plus a mod; **~39 tok/s single, ~252 total at 32 users** |
+| [`4x-spark-cluster/intellect-4-nvfp4-tp4-ring.yaml`](recipes/4x-spark-cluster/intellect-4-nvfp4-tp4-ring.yaml) | [DevQuasar/PrimeIntellect.INTELLECT-4-NVFP4](https://huggingface.co/DevQuasar/PrimeIntellect.INTELLECT-4-NVFP4) | 4x DGX Spark, **switchless 200G RDMA ring** | The same at TP=4; **~57 tok/s single, ~374 total at 32 users** |
 | [`4x-spark-cluster/glm-5.4-nvfp4-tp4-ring.yaml`](recipes/4x-spark-cluster/glm-5.4-nvfp4-tp4-ring.yaml) | [DevQuasar/zai-org.GLM-5.4-NVFP4](https://huggingface.co/DevQuasar/zai-org.GLM-5.4-NVFP4) | 4x DGX Spark, **switchless 200G RDMA ring** | TP=4, MTP k=3, 262K context, text only, prebuilt vLLM PR image plus a mod; **~21 tok/s single, ~62 total at 32 users** |
 | [`4x-spark-cluster/glm-5.4-nvfp4-tp4-ring-vision.yaml`](recipes/4x-spark-cluster/glm-5.4-nvfp4-tp4-ring-vision.yaml) | [DevQuasar/zai-org.GLM-5.4-NVFP4](https://huggingface.co/DevQuasar/zai-org.GLM-5.4-NVFP4) | 4x DGX Spark, **switchless 200G RDMA ring** | The recipe above with **image input** (up to 4 images per request) |
 | [`4x-spark-cluster/deepseek-v4.1-flash-1214-tp4-ring.yaml`](recipes/4x-spark-cluster/deepseek-v4.1-flash-1214-tp4-ring.yaml) | [deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) | 4x DGX Spark, **switchless 200G RDMA ring** (4 QSFP56 cables) | TP=4, DSpark k=7, 1M context, vision; **~66 tok/s single, ~216 sustained at 16** |
@@ -200,6 +202,97 @@ has been run.
 Spark, fixes per-layer quantization for GLM-5.4's looped layers, and lets vLLM load the NVFP4 MTP layer.
 Its README lists each change. The attention
 kernels are from [tonyd2wild/glm-5.4-int4-int8mix-4x-dgx-spark](https://github.com/tonyd2wild/glm-5.4-int4-int8mix-4x-dgx-spark) (Apache-2.0).
+
+## INTELLECT-4 NVFP4 on 2x or 4x DGX Spark
+
+The 170 GB [NVFP4 checkpoint](https://huggingface.co/DevQuasar/PrimeIntellect.INTELLECT-4-NVFP4) of INTELLECT-4 (284B, 13B active,
+text only) with its full 1M context and MTP speculative decoding, on a directly cabled pair or a switchless ring of four.
+
+**Measured (December 2026), 2 MTP tokens:**
+
+| | 2x DGX Spark | 4x DGX Spark |
+|---|---:|---:|
+| Decode, one request (average of prose, code, math, JSON) | **39.0 tok/s** | **56.9 tok/s** |
+| The same without MTP | 24.2 tok/s | 33.0 tok/s |
+| 32 parallel requests, total | **252 tok/s** | **374 tok/s** |
+| Context per request | 1,048,576 tokens | 1,048,576 tokens |
+| KV cache (FP8) | 1.75M tokens | 5.75M tokens |
+| Weights per Spark | ~81 GiB | ~41 GiB |
+| Free memory per Spark, lowest point | 4 GiB | 28 GiB |
+| 999K-token prompt | read in 18 min, then 35 tok/s | read in 16 min, then 41 tok/s |
+| Startup | ~4 minutes | ~4 minutes |
+
+**Parallel requests** (2 MTP tokens, ~510-token prompts, 256 tokens of output, all started together).
+
+Four Sparks:
+
+| Users | Per user | Total | First token |
+|---:|---:|---:|---:|
+| 1 | 52.5 tok/s | **47.9 tok/s** | 0.5 s |
+| 2 | 43.2 tok/s | **76.6 tok/s** | 0.5 s |
+| 4 | 41.8 tok/s | **132.7 tok/s** | 0.9 s |
+| 8 | 29.3 tok/s | **175.3 tok/s** | 1.9 s |
+| 16 | 21.5 tok/s | **256.7 tok/s** | 2.4 s |
+| 32 | 15.8 tok/s | **373.6 tok/s** | 3.9 s |
+
+Two Sparks:
+
+| Users | Per user | Total | First token |
+|---:|---:|---:|---:|
+| 1 | 35.9 tok/s | **33.3 tok/s** | 0.6 s |
+| 2 | 34.0 tok/s | **59.3 tok/s** | 0.6 s |
+| 8 | 20.4 tok/s | **129.0 tok/s** | 1.9 s |
+| 16 | 14.4 tok/s | **180.3 tok/s** | 3.0 s |
+| 32 | 10.4 tok/s | **252.0 tok/s** | 5.0 s |
+
+Per user is the mean decode speed after the first token. Total is all output tokens over the whole run, including the time spent reading prompts.
+
+**MTP sweep** (tok/s, single runs, so a few percent either way may be noise):
+
+| MTP tokens | 2 Sparks, one user | 2 Sparks, 32 users total | 4 Sparks, one user | 4 Sparks, 32 users total |
+|---:|---:|---:|---:|---:|
+| off | 24.2 | 190 | 33.0 | 303 |
+| 1 | 35.8 | 230 | – | – |
+| **2 (default)** | 39.0 | 252 | 56.9 | 374 |
+| 3 | 40.0 | 241 | 58.1 | 366 |
+| 4 | 36.3 | 235 | 55.5 | 335 |
+| 6 | 31.6 | 210 | – | – |
+
+Checked with GSM8K (148 of 150) and MMLU (160 of 175) subsets, tool calls, and 3 facts hidden in a 999K-token prompt (all found on
+both setups).
+
+**Setup:**
+
+1. **Network:** two Sparks need a direct 200G cable, addressed, with passwordless SSH
+   ([`env/pair-200g.env.example`](env/pair-200g.env.example)). For four, cable and address the ring as in steps 1–3 of the DeepSeek
+   ring section above.
+2. **Image:** the recipes pull
+   [`devquasarai/vllm-glm54-dgx-spark:pr77220-f7cfc345-sm121`](https://hub.docker.com/r/devquasarai/vllm-glm54-dgx-spark)
+   (arm64, 27 GB), the same vLLM build as the GLM-5.4 recipes, and copy it to the other nodes.
+3. **Model:** put it in the Hugging Face cache **on every node**: `hf download DevQuasar/PrimeIntellect.INTELLECT-4-NVFP4` once, then
+   copy `~/.cache/huggingface/hub/models--DevQuasar--PrimeIntellect.INTELLECT-4-NVFP4` to the others.
+4. **Launch** from the first node:
+   ```bash
+   cd spark-vllm-docker
+   cp -r /path/to/spark-vllm-recipes/mods/intellect4-sm12x mods/
+   mkdir -p recipes/2x-spark-pair recipes/4x-spark-cluster
+
+   # two Sparks
+   cp /path/to/spark-vllm-recipes/recipes/2x-spark-pair/intellect-4-nvfp4-tp2.yaml recipes/2x-spark-pair/
+   ./run-recipe.sh recipes/2x-spark-pair/intellect-4-nvfp4-tp2.yaml \
+       --config .env.pair --no-ray -d --name intellect4
+
+   # four Sparks
+   cp /path/to/spark-vllm-recipes/recipes/4x-spark-cluster/intellect-4-nvfp4-tp4-ring.yaml recipes/4x-spark-cluster/
+   ./run-recipe.sh recipes/4x-spark-cluster/intellect-4-nvfp4-tp4-ring.yaml \
+       --config .env.ring --no-ray -d --name intellect4
+   ```
+
+The API comes up at `http://<head-ip>:8000/v1`, model name `intellect-4`. On two Sparks, stop everything else that uses memory first, or
+add `-- --kv-cache-memory-bytes 8000000000` to leave ~13 GiB per node for another model (still one full 1M context).
+
+[`mods/intellect4-sm12x`](mods/intellect4-sm12x) is required: it adds the INTELLECT-4 chat format, reasoning parser and tool-call parser
+from vLLM [PR #73587](https://github.com/vllm-project/vllm/pull/73587), which was merged after this image was built.
 
 ## Qwen4-35B-A3B-NVFP4 on a 2x DGX Spark pair
 
