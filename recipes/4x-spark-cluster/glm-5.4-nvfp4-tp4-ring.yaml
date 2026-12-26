@@ -1,34 +1,43 @@
 # Recipe: GLM-5.4 NVFP4 on 4x DGX Spark, TP=4 over a SWITCHLESS 200G RDMA ring.
 #
-# STATUS: works (2026-12-25) with 262,144 tokens of context and up to 32 parallel requests. Math, code and tool-call
-# prompts were answered correctly, and all 3 facts hidden in 4K, 16K, 60K and 257K-token prompts were found.
-# No quality benchmark has been run. Measured: 8.5-9.0 tok/s decode, ~345-410 tok/s prompt processing (4K tokens
-# ~10 s, 257K tokens ~12.5 min), 100.4 GiB of weights per node, startup ~6 min, 2.2 GiB of memory free
-# on the first node at the lowest point.
+# STATUS: works (2026-12-25) with 262,144 tokens of context, MTP speculative decoding and up to 32 parallel
+# requests. Math, code and tool-call prompts and a fact hidden in a 4K-token prompt were answered correctly.
+# No quality benchmark has been run. ~102 GiB of weights per node, startup ~6 min, 4.0 GiB of memory free on
+# the first node at the lowest point with 32 users.
 #
-# Parallel requests (~510-token prompts, 256 tokens out, all started together):
-#   users   per user tok/s   total tok/s   mean time to first token
-#     1          8.6              8.2            1.6 s
-#     2          8.0             14.9            2.4 s
-#     4          6.8             24.7            3.8 s
-#     8          4.6             33.1            6.4 s
-#    16          2.8             39.7           11.4 s
-#    32          2.0             53.3           21.8 s
+# num_speculative_tokens sweep, tok/s (one user: average of prose, code, math and JSON; totals: ~510-token
+# prompts, 128 tokens out, prompt reading included; single runs):
+#   MTP tokens     one user    4 users total   8 users total
+#   off              12.3              –               –
+#   2                20.9           25.1            34.1
+#   3                21.4           24.8            32.5
+#   4                22.6           24.0            29.3
+#   5                20.3           21.7            27.7
+#   6                19.0           19.4            27.0
+#   7                18.8           20.7            25.2
+# 3 is the default: about as fast as 4 for one user (21.5 and 20.8 over two more runs each), and faster in total
+# from 8 users up.
+#
+# Parallel requests with 3 MTP tokens (~510-token prompts, 256 tokens out, all started together):
+#   users   per user tok/s   total tok/s   mean time to first token   total with 4 MTP tokens
+#     1          13.9             12.8            1.6 s                    13.2
+#     2          10.8             19.2            2.4 s                    18.5
+#     4           7.4             25.8            3.9 s                    25.6
+#     8           5.5             36.6            7.2 s                    32.5
+#    16           3.7             47.1           12.8 s                    44.5
+#    32           2.6             62.2           24.4 s                    57.8
 # Per user is decode speed after the first token; total is all output over the whole run, prompts included.
-# All requests share the 268,580-token KV cache, so only one can use the full context at a time.
+# All requests share the 264,371-token KV cache, so only one can use the full context at a time.
 #
 # Long context comes from splitting the KV cache over the 4 nodes (--decode-context-parallel-size 4) and
-# storing it in 4 bits (nvfp4_ds_mla). For short prompts, this is faster (~10 tok/s decode, ~615 tok/s
-# prompt, 69.5 tok/s total for 32 users) with 16K context and a 40,762-token KV cache:
-#   append: -- --decode-context-parallel-size 1 --kv-cache-dtype fp8_ds_mla \
-#              --kv-cache-memory-bytes 2500000000 --max-model-len 16384
+# storing it in 4 bits (nvfp4_ds_mla).
 #
 # For spark-vllm-docker (https://github.com/eugr/spark-vllm-docker). Cabling, ring addressing and the
 # NCCL settings are the same as in deepseek-v4.1-flash-1214-tp4-ring.yaml; see its header.
 #
-# Weights: DevQuasar/zai-org.GLM-5.4-BF16-NVFP4 (442.6 GB) in every node's HF cache. Download it once
-#   (hf download DevQuasar/zai-org.GLM-5.4-BF16-NVFP4), then copy
-#   ~/.cache/huggingface/hub/models--DevQuasar--zai-org.GLM-5.4-BF16-NVFP4 to the other nodes over the ring.
+# Weights: DevQuasar/zai-org.GLM-5.4-NVFP4 (428.4 GB) in every node's HF cache. Download it once
+#   (hf download DevQuasar/zai-org.GLM-5.4-NVFP4), then copy
+#   ~/.cache/huggingface/hub/models--DevQuasar--zai-org.GLM-5.4-NVFP4 to the other nodes over the ring.
 #
 # Image: GLM-5.4 is not in vLLM main yet. The recipe pulls a prebuilt arm64 image of PR #77220 and copies
 # it to the other nodes: devquasarai/vllm-glm54-dgx-spark:pr77220-f7cfc345-sm121
@@ -38,23 +47,21 @@
 #
 # Mod: mods/glm54-sm12x (copy it into spark-vllm-docker/mods). The PR alone cannot start on a Spark:
 # its sparse attention kernels are SM90/SM100 only, and it builds layers 54-77 of per-layer quantized
-# checkpoints as bf16. The mod also reads this checkpoint's weight_scale tensors, stored as U8, as the
-# FP8 values they are; without that the output is gibberish. Details in the mod's README.
+# checkpoints as bf16. The mod also lets vLLM load the NVFP4 MTP layer. Details in the mod's README.
 #
 # Run from the first node (rank 0, serves the API):
 #   ./run-recipe.sh recipes/4x-spark-cluster/glm-5.4-nvfp4-tp4-ring.yaml \
 #       --config .env.ring --no-ray -d --name glm54ring
 #
-# Memory: ~100 GiB of weights per node leaves little room, so the KV cache is a fixed, small size.
+# Memory: ~102 GiB of weights per node leaves little room, so the KV cache is a fixed, small size.
 # ag_rs and --no-dcp-q-replicate avoid extra weight copies (1.6 GiB per node for the default a2a).
-# 393,216 tokens of context (3.1 GB of KV) starts, but the first node drops to 2.0 GiB free on a 4K prompt.
 # Nothing else that uses the GPU should run on the nodes.
 
 recipe_version: "1"
 name: GLM-5.4-NVFP4 (TP=4, 200G ring)
 description: DevQuasar GLM-5.4 NVFP4 on four DGX Sparks, TP=4 over a switchless 200G RDMA ring
 
-model: DevQuasar/zai-org.GLM-5.4-BF16-NVFP4
+model: DevQuasar/zai-org.GLM-5.4-NVFP4
 
 container: devquasarai/vllm-glm54-dgx-spark:pr77220-f7cfc345-sm121
 pull_image: true
@@ -69,10 +76,11 @@ defaults:
   host: 0.0.0.0
   tensor_parallel: 4
   gpu_memory_utilization: 0.88     # startup check only (~109 GiB is free by then): kv_cache_memory_bytes sets the KV size
-  kv_cache_memory_bytes: 2100000000   # 268,580 tokens
+  kv_cache_memory_bytes: 2100000000   # 264,371 tokens
   max_model_len: 262144
   max_num_seqs: 32
   max_num_batched_tokens: 1024
+  num_speculative_tokens: 3        # see the measurements above
 
 env:
   NCCL_IB_DISABLE: "0"
@@ -88,6 +96,9 @@ env:
   NCCL_IB_ROCE_VERSION_NUM: "2"
   NCCL_IB_ADDR_FAMILY: "AF_INET"
   NCCL_DEBUG: "VERSION"
+  NCCL_MAX_NCHANNELS: "4"      # these three free ~4.8 GiB per node: NCCL otherwise takes ~5 GiB of buffers
+  NCCL_MIN_NCHANNELS: "4"
+  NCCL_BUFFSIZE: "1048576"
   VLLM_ENABLE_ROCE_ALLREDUCE: "0"
   VLLM_ENGINE_READY_TIMEOUT_S: "3600"
   VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: "1800"
@@ -96,7 +107,7 @@ env:
   HF_HUB_OFFLINE: "1"
 
 command: |
-  vllm serve DevQuasar/zai-org.GLM-5.4-BF16-NVFP4 \
+  vllm serve DevQuasar/zai-org.GLM-5.4-NVFP4 \
       --served-model-name glm-5.4 \
       --host {host} \
       --port {port} \
@@ -113,7 +124,9 @@ command: |
       --max-model-len {max_model_len} \
       --max-num-seqs {max_num_seqs} \
       --max-num-batched-tokens {max_num_batched_tokens} \
-      --enforce-eager \
+      --speculative-config '{{"method":"mtp","num_speculative_tokens":{num_speculative_tokens}}}' \
+      --compilation-config '{{"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1,2,4,8,16,32]}}' \
+      --kernel-config '{{"enable_jit_warmup":false}}' \
       --reasoning-parser glm47 \
       --tool-call-parser glm47 \
       --enable-auto-tool-choice

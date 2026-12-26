@@ -11,7 +11,7 @@ on real hardware; its header documents why it's configured the way it is.
 | Recipe | Model | Hardware | Notes |
 |---|---|---|---|
 | [`2x-spark-pair/qwen4-35b-a3b-nvfp4-tp2.yaml`](recipes/2x-spark-pair/qwen4-35b-a3b-nvfp4-tp2.yaml) | [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | 2x DGX Spark, direct 200G cable | TP=2, NVFP4 KV cache, MTP k=3, 1M context, ~50–54 tok/s |
-| [`4x-spark-cluster/glm-5.4-nvfp4-tp4-ring.yaml`](recipes/4x-spark-cluster/glm-5.4-nvfp4-tp4-ring.yaml) | [DevQuasar/zai-org.GLM-5.4-BF16-NVFP4](https://huggingface.co/DevQuasar/zai-org.GLM-5.4-BF16-NVFP4) | 4x DGX Spark, **switchless 200G RDMA ring** | TP=4, 262K context, text only, prebuilt vLLM PR image plus a mod; proof of concept, ~9 tok/s |
+| [`4x-spark-cluster/glm-5.4-nvfp4-tp4-ring.yaml`](recipes/4x-spark-cluster/glm-5.4-nvfp4-tp4-ring.yaml) | [DevQuasar/zai-org.GLM-5.4-NVFP4](https://huggingface.co/DevQuasar/zai-org.GLM-5.4-NVFP4) | 4x DGX Spark, **switchless 200G RDMA ring** | TP=4, MTP k=3, 262K context, text only, prebuilt vLLM PR image plus a mod; **~21 tok/s single, ~62 total at 32 users** |
 | [`4x-spark-cluster/deepseek-v4.1-flash-1214-tp4-ring.yaml`](recipes/4x-spark-cluster/deepseek-v4.1-flash-1214-tp4-ring.yaml) | [deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) | 4x DGX Spark, **switchless 200G RDMA ring** (4 QSFP56 cables) | TP=4, DSpark k=7, 1M context, vision; **~66 tok/s single, ~216 sustained at 16** |
 | [`4x-spark-cluster/deepseek-v4.1-flash-1214-tp4-lan.yaml`](recipes/4x-spark-cluster/deepseek-v4.1-flash-1214-tp4-lan.yaml) | [deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) | 4x DGX Spark, **no 200G switch** (10 GbE) | TP=4, DSpark k=7, 1M context, engram tables on NVMe |
 
@@ -107,36 +107,63 @@ with Stock NCCL", and the addressing is spark-vllm-docker's `setup-cluster.sh --
 
 ## GLM-5.4 NVFP4 on 4x DGX Spark over a switchless 200G ring
 
-A proof that the 442.6 GB [NVFP4 checkpoint](https://huggingface.co/DevQuasar/zai-org.GLM-5.4-BF16-NVFP4)
-runs on four Sparks. Weights take 100 GiB of each node's memory, so the KV cache is stored in 4 bits and
-split over the nodes to reach 262K context. It is not tuned for speed.
+A proof that the 428.4 GB [NVFP4 checkpoint](https://huggingface.co/DevQuasar/zai-org.GLM-5.4-NVFP4)
+runs on four Sparks. Weights take 102 GiB of each node's memory, so the KV cache is stored in 4 bits and
+split over the nodes to reach 262K context. MTP speculative decoding and CUDA graphs are on.
 
 **Measured (December 2026):**
 
 | | |
 |---|---|
-| Single stream decode | 8.5–9.0 tok/s |
-| Time to first token | ~0.5–0.9 s short prompt, ~10 s at 4K tokens, ~39 s at 15K, ~12.5 min at 257K |
-| Context | 262,144 tokens, up to 32 parallel requests; 268,580 tokens of KV cache |
-| Memory per Spark | 100.4 GiB weights; 2.2 GiB free on the first node at the lowest point, 3.2 GiB or more on the others |
+| Decode, one request | ~21.5 tok/s on average, 12.3 without MTP |
+| Time to first token | ~0.5–1.5 s short prompt, ~12 s at 4K tokens; ~12.5 min at 257K, measured before the speed tuning |
+| Context | 262,144 tokens, up to 32 parallel requests |
+| KV cache | 264,371 tokens, 4-bit (`nvfp4_ds_mla`), split over the 4 Sparks |
+| Memory per Spark | ~102 GiB weights; 4.0 GiB free on the first node at the lowest point with 32 users, 5.4 GiB or more on the others |
 | Startup | ~6 minutes |
 
-Parallel requests, with ~510-token prompts and 256 tokens of output, all started together:
+### Benchmarks
 
-| Users | Per user, 262K | Total, 262K | First token, 262K | Per user, 16K option | Total, 16K option |
-|---:|---:|---:|---:|---:|---:|
-| 1 | 8.6 tok/s | 8.2 tok/s | 1.6 s | 10.2 tok/s | 9.8 tok/s |
-| 2 | 8.0 | 14.9 | 2.4 s | 8.8 | 16.6 |
-| 4 | 6.8 | 24.7 | 3.8 s | 6.9 | 25.9 |
-| 8 | 4.6 | 33.1 | 6.4 s | 5.1 | 37.9 |
-| 16 | 2.8 | 39.7 | 11.4 s | 3.5 | 50.3 |
-| 32 | 2.0 | 53.3 | 21.8 s | 2.5 | 69.5 |
+All at 262,144 tokens of context on four DGX Sparks. The recipe uses 3 MTP tokens.
+
+**Parallel requests** (~510-token prompts, 256 tokens of output, all started together):
+
+| Users | Per user | Total | First token | Total with 4 MTP tokens |
+|---:|---:|---:|---:|---:|
+| 1 | 13.9 tok/s | **12.8 tok/s** | 1.6 s | 13.2 tok/s |
+| 2 | 10.8 tok/s | **19.2 tok/s** | 2.4 s | 18.5 tok/s |
+| 4 | 7.4 tok/s | **25.8 tok/s** | 3.9 s | 25.6 tok/s |
+| 8 | 5.5 tok/s | **36.6 tok/s** | 7.2 s | 32.5 tok/s |
+| 16 | 3.7 tok/s | **47.1 tok/s** | 12.8 s | 44.5 tok/s |
+| 32 | 2.6 tok/s | **62.2 tok/s** | 24.4 s | 57.8 tok/s |
 
 Per user is the mean decode speed after the first token. Total is all output tokens over the whole run, including the time spent reading prompts. All requests share one KV cache.
 
-Checked with short math, code and tool-call prompts, and with 3 facts hidden in 4K, 16K, 60K and 257K-token
-prompts (all found). No quality benchmark has been run. Images, video and speculative decoding (MTP) are off.
-For short prompts, the header of the recipe lists options for a 16K-context setup that is faster (~10 tok/s, ~615 tok/s prompt processing).
+**One user, by type of text** (decode speed, mean of two runs):
+
+| Text | 3 MTP tokens | 4 MTP tokens |
+|---|---:|---:|
+| Prose | 17.8 tok/s | 17.3 tok/s |
+| Code | 20.7 tok/s | 20.5 tok/s |
+| Math | 22.4 tok/s | 20.8 tok/s |
+| JSON | 25.2 tok/s | 24.7 tok/s |
+| **Average** | **21.5** tok/s | **20.8** tok/s |
+
+**MTP sweep** (single runs, 128 tokens of output for the totals, so small differences may be noise):
+
+| MTP tokens | One user, average | 4 users, total | 8 users, total |
+|---:|---:|---:|---:|
+| off | 12.3 tok/s | – | – |
+| 2 | 20.9 | 25.1 | 34.1 |
+| **3 (default)** | 21.4 | 24.8 | 32.5 |
+| 4 | 22.6 | 24.0 | 29.3 |
+| 5 | 20.3 | 21.7 | 27.7 |
+| 6 | 19.0 | 19.4 | 27.0 |
+| 7 | 18.8 | 20.7 | 25.2 |
+
+Checked with short math, code and tool-call prompts and a fact hidden in a 4K-token prompt; before the speed
+tuning, also with 3 facts hidden in a 257K-token prompt (all found). No quality benchmark has been run. Images
+and video are off.
 
 **Setup:**
 
@@ -150,8 +177,8 @@ For short prompts, the header of the recipe lists options for a 16K-context setu
    ./build-and-copy.sh -t vllm-glm54 --vllm-repo https://github.com/JaredforReal/vllm.git \
        --vllm-ref f7cfc345b990792972fa1fbde2c08fbc2e52ae18 --flashinfer-ref v0.7.4 --gpu-arch 12.1a
    ```
-3. Put the model in the Hugging Face cache **on every node**: `hf download DevQuasar/zai-org.GLM-5.4-BF16-NVFP4`
-   once, then copy `~/.cache/huggingface/hub/models--DevQuasar--zai-org.GLM-5.4-BF16-NVFP4` to the others.
+3. Put the model in the Hugging Face cache **on every node**: `hf download DevQuasar/zai-org.GLM-5.4-NVFP4`
+   once, then copy `~/.cache/huggingface/hub/models--DevQuasar--zai-org.GLM-5.4-NVFP4` to the others.
 4. Stop everything else that uses memory on the Sparks, then launch from the first node:
    ```bash
    cd spark-vllm-docker
@@ -164,8 +191,8 @@ For short prompts, the header of the recipe lists options for a 16K-context setu
 The API comes up at `http://<head-ip>:8000/v1`, model name `glm-5.4`.
 
 [`mods/glm54-sm12x`](mods/glm54-sm12x) is required: it adds sparse attention kernels that run on the
-Spark, fixes per-layer quantization for GLM-5.4's looped layers, and reads this checkpoint's scale tensors
-with the right type (without it the output is gibberish). Its README lists each change. The attention
+Spark, fixes per-layer quantization for GLM-5.4's looped layers, and lets vLLM load the NVFP4 MTP layer.
+Its README lists each change. The attention
 kernels are from [tonyd2wild/glm-5.4-int4-int8mix-4x-dgx-spark](https://github.com/tonyd2wild/glm-5.4-int4-int8mix-4x-dgx-spark) (Apache-2.0).
 
 ## Qwen4-35B-A3B-NVFP4 on a 2x DGX Spark pair

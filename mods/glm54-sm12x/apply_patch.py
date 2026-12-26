@@ -254,6 +254,36 @@ EDITS = {
             "        from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import",
         ),
     ],
+    # (Tech2wild) The loader copies this into the draft's own quant config. Without it
+    # the MTP layer's fused projections are built unquantized.
+    "models/glm_loop/nvidia/mtp.py": [
+        (
+            "    model_cls = GlmLoopMultiTokenPredictor\n",
+            "    model_cls = GlmLoopMultiTokenPredictor\n"
+            "    packed_modules_mapping = {\n"
+            '        "gate_up_proj": ["gate_proj", "up_proj"],\n'
+            '        "fused_qkv_a_proj": ["q_a_proj", "kv_a_proj_with_mqa"],\n'
+            "    }\n",
+        ),
+        # The draft is otherwise built with the target's per-layer recipes, which have
+        # no layer 78: use the recipes in the draft's own config.
+        (
+            "        use_mxfp8_weights(vllm_config.quant_config)\n",
+            "        if isinstance(\n"
+            '            getattr(vllm_config.quant_config, "quantized_layers", None), dict\n'
+            "        ):\n"
+            "            vllm_config = replace(\n"
+            "                vllm_config,\n"
+            "                quant_config=type(vllm_config)._get_quantization_config(\n"
+            "                    draft_model_config, vllm_config.load_config\n"
+            "                ),\n"
+            "            )\n"
+            "            vllm_config.quant_config.packed_modules_mapping = (\n"
+            "                self.packed_modules_mapping\n"
+            "            )\n"
+            "        use_mxfp8_weights(vllm_config.quant_config)\n",
+        ),
+    ],
     "models/deepseek_v32/nvidia/ops/fused_q_cutedsl.py": [
         (
             "        current_platform.has_device_capability(100)\n"
