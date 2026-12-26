@@ -12,6 +12,7 @@ on real hardware; its header documents why it's configured the way it is.
 |---|---|---|---|
 | [`2x-spark-pair/qwen4-35b-a3b-nvfp4-tp2.yaml`](recipes/2x-spark-pair/qwen4-35b-a3b-nvfp4-tp2.yaml) | [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | 2x DGX Spark, direct 200G cable | TP=2, NVFP4 KV cache, MTP k=3, 1M context, ~50–54 tok/s |
 | [`4x-spark-cluster/glm-5.4-nvfp4-tp4-ring.yaml`](recipes/4x-spark-cluster/glm-5.4-nvfp4-tp4-ring.yaml) | [DevQuasar/zai-org.GLM-5.4-NVFP4](https://huggingface.co/DevQuasar/zai-org.GLM-5.4-NVFP4) | 4x DGX Spark, **switchless 200G RDMA ring** | TP=4, MTP k=3, 262K context, text only, prebuilt vLLM PR image plus a mod; **~21 tok/s single, ~62 total at 32 users** |
+| [`4x-spark-cluster/glm-5.4-nvfp4-tp4-ring-vision.yaml`](recipes/4x-spark-cluster/glm-5.4-nvfp4-tp4-ring-vision.yaml) | [DevQuasar/zai-org.GLM-5.4-NVFP4](https://huggingface.co/DevQuasar/zai-org.GLM-5.4-NVFP4) | 4x DGX Spark, **switchless 200G RDMA ring** | The recipe above with **image input** (up to 4 images per request) |
 | [`4x-spark-cluster/deepseek-v4.1-flash-1214-tp4-ring.yaml`](recipes/4x-spark-cluster/deepseek-v4.1-flash-1214-tp4-ring.yaml) | [deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) | 4x DGX Spark, **switchless 200G RDMA ring** (4 QSFP56 cables) | TP=4, DSpark k=7, 1M context, vision; **~66 tok/s single, ~216 sustained at 16** |
 | [`4x-spark-cluster/deepseek-v4.1-flash-1214-tp4-lan.yaml`](recipes/4x-spark-cluster/deepseek-v4.1-flash-1214-tp4-lan.yaml) | [deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) | 4x DGX Spark, **no 200G switch** (10 GbE) | TP=4, DSpark k=7, 1M context, engram tables on NVMe |
 
@@ -162,8 +163,7 @@ Per user is the mean decode speed after the first token. Total is all output tok
 | 7 | 18.8 | 20.7 | 25.2 |
 
 Checked with short math, code and tool-call prompts and a fact hidden in a 4K-token prompt, and
-with 3 facts hidden in a 257K-token prompt (all found). No quality benchmark has been run. Images
-and video are off.
+with 3 facts hidden in a 257K-token prompt (all found). No quality benchmark has been run.
 
 **Setup:**
 
@@ -189,6 +189,12 @@ and video are off.
    ```
 
 The API comes up at `http://<head-ip>:8000/v1`, model name `glm-5.4`.
+
+**With images:** launch [`glm-5.4-nvfp4-tp4-ring-vision.yaml`](recipes/4x-spark-cluster/glm-5.4-nvfp4-tp4-ring-vision.yaml) instead; the setup is the same.
+It keeps the 262K context and the text speed, and accepts up to 4 images per request (no video). Images are limited to
+2,048 tokens each, because the first node has little memory left and prepares all incoming images at once. Avoid sending
+many large images in parallel. Checked with simple images (shapes, an invoice, a chart, small text); no vision benchmark
+has been run.
 
 [`mods/glm54-sm12x`](mods/glm54-sm12x) is required: it adds sparse attention kernels that run on the
 Spark, fixes per-layer quantization for GLM-5.4's looped layers, and lets vLLM load the NVFP4 MTP layer.
