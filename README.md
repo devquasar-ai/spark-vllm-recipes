@@ -12,6 +12,7 @@ on real hardware; its header documents why it's configured the way it is.
 |---|---|---|---|
 | [`2x-spark-pair/qwen4-35b-a3b-nvfp4-tp2.yaml`](recipes/2x-spark-pair/qwen4-35b-a3b-nvfp4-tp2.yaml) | [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | 2x DGX Spark, direct 200G cable | TP=2, NVFP4 KV cache, MTP k=3, 1M context, ~50–54 tok/s |
 | [`2x-spark-pair/intellect-4-nvfp4-tp2.yaml`](recipes/2x-spark-pair/intellect-4-nvfp4-tp2.yaml) | [DevQuasar/PrimeIntellect.INTELLECT-4-NVFP4](https://huggingface.co/DevQuasar/PrimeIntellect.INTELLECT-4-NVFP4) | 2x DGX Spark, direct 200G cable | TP=2, MTP k=2, 1M context, prebuilt vLLM image plus a mod; **~39 tok/s single, ~252 total at 32 users** |
+| [`2x-spark-pair/hy4.1-flash-nvfp4-tp2.yaml`](recipes/2x-spark-pair/hy4.1-flash-nvfp4-tp2.yaml) | [DevQuasar/tencent.Hy4.1-flash-NVFP4](https://huggingface.co/DevQuasar/tencent.Hy4.1-flash-NVFP4) | 2x DGX Spark, direct 200G cable | TP=2, DFly k=4, 1M context, images, 4-bit Engram tables, official vLLM image plus a mod; **~45 tok/s single, ~191 total at 32 users** |
 | [`4x-spark-cluster/intellect-4-nvfp4-tp4-ring.yaml`](recipes/4x-spark-cluster/intellect-4-nvfp4-tp4-ring.yaml) | [DevQuasar/PrimeIntellect.INTELLECT-4-NVFP4](https://huggingface.co/DevQuasar/PrimeIntellect.INTELLECT-4-NVFP4) | 4x DGX Spark, **switchless 200G RDMA ring** | The same at TP=4; **~57 tok/s single, ~374 total at 32 users** |
 | [`4x-spark-cluster/glm-5.4-nvfp4-tp4-ring.yaml`](recipes/4x-spark-cluster/glm-5.4-nvfp4-tp4-ring.yaml) | [DevQuasar/zai-org.GLM-5.4-NVFP4](https://huggingface.co/DevQuasar/zai-org.GLM-5.4-NVFP4) | 4x DGX Spark, **switchless 200G RDMA ring** | TP=4, MTP k=3, 262K context, text only, prebuilt vLLM PR image plus a mod; **~21 tok/s single, ~62 total at 32 users** |
 | [`4x-spark-cluster/glm-5.4-nvfp4-tp4-ring-vision.yaml`](recipes/4x-spark-cluster/glm-5.4-nvfp4-tp4-ring-vision.yaml) | [DevQuasar/zai-org.GLM-5.4-NVFP4](https://huggingface.co/DevQuasar/zai-org.GLM-5.4-NVFP4) | 4x DGX Spark, **switchless 200G RDMA ring** | The recipe above with **image input** (up to 4 images per request) |
@@ -293,6 +294,70 @@ add `-- --kv-cache-memory-bytes 8000000000` to leave ~13 GiB per node for anothe
 
 [`mods/intellect4-sm12x`](mods/intellect4-sm12x) is required: it adds the INTELLECT-4 chat format, reasoning parser and tool-call parser
 from vLLM [PR #73587](https://github.com/vllm-project/vllm/pull/73587), which was merged after this image was built.
+
+## Hy4.1-flash NVFP4 on 2x DGX Spark
+
+The 137 GB [NVFP4 checkpoint](https://huggingface.co/DevQuasar/tencent.Hy4.1-flash-NVFP4) of Hy4.1-flash (~220B, ~12B active, text and images)
+with 4-bit Engram tables, its full 1M context and the built-in DFly drafter, on a directly cabled pair.
+
+**Measured (December 2026), thinking off:**
+
+| | |
+|---|---:|
+| Generation, one user (average of prose, code, math, JSON) | **45 tok/s** |
+| The same without speculative decoding | 18.6 tok/s |
+| 32 parallel requests, total | **191 tok/s** |
+| Context per request | 1,048,576 tokens |
+| KV cache | 1.57M tokens |
+| Free memory per Spark, lowest point | ~15 GiB |
+| 999K-token prompt | read in 12.3 min, then 32 tok/s; 3 of 3 hidden facts found |
+| Startup | ~4 minutes, ~8 the first time |
+
+**Parallel requests** (4 draft tokens, ~510-token prompts, 256 tokens of output, all started together):
+
+| Users | Per user | Total | First token |
+|---:|---:|---:|---:|
+| 1 | 24.0 tok/s | **22.9 tok/s** | 0.6 s |
+| 2 | 22.2 tok/s | **41.9 tok/s** | 0.5 s |
+| 4 | 17.4 tok/s | **58.1 tok/s** | 1.7 s |
+| 8 | 14.2 tok/s | **88.7 tok/s** | 2.9 s |
+| 16 | 11.4 tok/s | **128.6 tok/s** | 5.3 s |
+| 32 | 8.4 tok/s | **191.3 tok/s** | 7.6 s |
+
+**Draft-token sweep** (tok/s; one user is the mean of two runs, the totals are single runs):
+
+| Draft tokens | One user | 8 users, total | 32 users, total |
+|---:|---:|---:|---:|
+| off | 18.6 | 93 | 220 |
+| 3 | 40.6 | 102 | 192 |
+| **4 (default)** | 45.1 | 89 | 191 |
+| 5 | 45.3 | 74 | 159 |
+| 7 | 45.1 | 82 | 175 |
+
+The totals for "off" and 5 were taken soon after a start, so they may be a little low.
+
+GSM8K and MMLU subsets score the same as RadixArk's build with BF16 Engram tables, within one to three questions (numbers in the recipe's header).
+
+**Setup:**
+
+1. **Network:** a direct 200G cable, addressed, with passwordless SSH ([`env/pair-200g.env.example`](env/pair-200g.env.example)).
+2. **Model:** put it in the Hugging Face cache **on both nodes**: `hf download DevQuasar/tencent.Hy4.1-flash-NVFP4` once, then copy
+   `~/.cache/huggingface/hub/models--DevQuasar--tencent.Hy4.1-flash-NVFP4` to the other.
+3. **Launch** from the first node, with nothing else using much memory. The recipe pulls the official `vllm/vllm-openai:hy41-flash` image:
+   ```bash
+   cd spark-vllm-docker
+   cp -r /path/to/spark-vllm-recipes/mods/hy41-engram4 mods/
+   mkdir -p recipes/2x-spark-pair
+   cp /path/to/spark-vllm-recipes/recipes/2x-spark-pair/hy4.1-flash-nvfp4-tp2.yaml recipes/2x-spark-pair/
+   ./run-recipe.sh recipes/2x-spark-pair/hy4.1-flash-nvfp4-tp2.yaml \
+       --config .env.pair --no-ray -d --name hy41
+   ```
+
+The API comes up at `http://<head-ip>:8000/v1`, model name `hy4.1-flash`. Thinking is on by default; turn it off per request with
+`"chat_template_kwargs": {"reasoning_effort": "no_think"}`.
+
+[`mods/hy41-engram4`](mods/hy41-engram4) is required: it teaches vLLM to read the 4-bit Engram tables. The experts in the checkpoint are
+from [RadixArk/Hy4.1-flash-NVFP4](https://huggingface.co/RadixArk/Hy4.1-flash-NVFP4).
 
 ## Qwen4-35B-A3B-NVFP4 on a 2x DGX Spark pair
 

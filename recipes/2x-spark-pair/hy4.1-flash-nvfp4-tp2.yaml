@@ -1,0 +1,108 @@
+# Recipe: Hy4.1-flash NVFP4 with 4-bit Engram tables on two DGX Sparks, TP=2, 1M tokens of context, DFly speculative decoding, images.
+#
+# STATUS: works (2026-12-30). Chat, thinking, tool calls and images work; 3 of 3 hidden facts were found at 31K, 127K, 399K and 999K tokens.
+# GSM8K 146/150 (twice), MMLU 159 and 162 of 175 (subsets, thinking off). RadixArk's build with BF16 Engram tables: 147/150 and 159-160/175.
+# Weights ~51 GiB per Spark plus ~17 GiB of Engram tables, KV cache 1,573,979 tokens, ~15 GiB free per Spark at the lowest point.
+#
+# num_speculative_tokens sweep (one user: average of prose, code, math and JSON, two runs; totals: ~510-token prompts,
+# 256 tokens out, prompt reading included, single runs):
+#   draft tokens   one user tok/s   8 users total   32 users total
+#            off             18.6              93              220
+#              3             40.6             102              192
+#              4             45.1              89              191
+#              5             45.3              74              159
+#              7             45.1              82              175
+# The totals for off and 5 were taken soon after a start, so they may be a little low.
+# 4 is the default: as fast as 5 and 7 for one user, and faster with many.
+#
+# Parallel requests with 4 draft tokens (~510-token prompts, 256 tokens out, all started together):
+#   users   per user tok/s   total tok/s   mean time to first token
+#       1             24.0          22.9                 0.6 s
+#       2             22.2          41.9                 0.5 s
+#       4             17.4          58.1                 1.7 s
+#       8             14.2          88.7                 2.9 s
+#      16             11.4         128.6                 5.3 s
+#      32              8.4         191.3                 7.6 s
+# Per user is generation speed after the first token; total is all output over the whole run, prompts included.
+# Long prompts (7 draft tokens): 31K tokens read at 2,641 tok/s, 127K at 2,313, 399K at 2,150, 999K at 1,355 (12.3 min); then 32-39 tok/s.
+#
+# For spark-vllm-docker (https://github.com/eugr/spark-vllm-docker). The NCCL settings let NCCL use whichever of the four RoCE
+# devices shares a subnet with the other node, so it doesn't matter which port the cable is in.
+#
+# Weights: DevQuasar/tencent.Hy4.1-flash-NVFP4 (137 GB) in both nodes' HF cache.
+# Image: the official vllm/vllm-openai:hy41-flash (arm64). Mod: mods/hy41-engram4 (copy it into spark-vllm-docker/mods) reads the 4-bit tables.
+#
+# --enable-expert-parallel is needed: without it each Spark holds all experts.
+# --kv-cache-memory-bytes sets the KV cache by hand, because vLLM does not count the Engram tables, which stay in host memory (the same
+# memory on a Spark). The first start compiles kernels for the Spark (~8 min, cached in ~/.cache/flashinfer); later starts take ~4 min.
+#
+# Run from the first node (rank 0, serves the API), with a cluster config for the pair (see env/pair-200g.env.example):
+#   ./run-recipe.sh recipes/2x-spark-pair/hy4.1-flash-nvfp4-tp2.yaml \
+#       --config .env.pair --no-ray -d --name hy41
+
+recipe_version: "1"
+name: Hy4.1-flash-NVFP4 (TP=2)
+description: DevQuasar Hy4.1-flash NVFP4 with 4-bit Engram tables on two DGX Sparks, TP=2, DFly
+
+model: DevQuasar/tencent.Hy4.1-flash-NVFP4
+
+container: vllm/vllm-openai:hy41-flash
+pull_image: true
+
+mods:
+  - mods/use-official-vllm
+  - mods/hy41-engram4
+
+cluster_only: true
+
+defaults:
+  port: 8000
+  host: 0.0.0.0
+  tensor_parallel: 2
+  gpu_memory_utilization: 0.8
+  kv_cache_memory_bytes: 16000000000   # per Spark: 1,573,979 tokens
+  max_model_len: 1048576
+  max_num_seqs: 32
+  max_num_batched_tokens: 8192
+  num_speculative_tokens: 4        # see the measurements above
+
+env:
+  NCCL_IB_DISABLE: "0"
+  NCCL_NET: "IB"
+  NCCL_NET_PLUGIN: "none"
+  NCCL_IB_HCA: "rocep1s0f0,roceP2p1s0f0,rocep1s0f1,roceP2p1s0f1"
+  NCCL_IB_SUBNET_AWARE_ROUTING: "1"
+  NCCL_IB_MERGE_NICS: "0"
+  NCCL_CROSS_NIC: "1"
+  NCCL_CUMEM_ENABLE: "1"
+  NCCL_RUNTIME_CONNECT: "1"
+  NCCL_IB_ROCE_VERSION_NUM: "2"
+  NCCL_IB_ADDR_FAMILY: "AF_INET"
+  NCCL_DEBUG: "VERSION"
+  NCCL_MAX_NCHANNELS: "4"
+  NCCL_MIN_NCHANNELS: "4"
+  NCCL_BUFFSIZE: "1048576"
+  MAX_JOBS: "8"                    # kernel compiler jobs on the first start; one per core needs too much memory
+  VLLM_ENGINE_READY_TIMEOUT_S: "3600"
+  VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: "1800"
+  PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
+  HF_HUB_OFFLINE: "1"
+
+command: |
+  vllm serve DevQuasar/tencent.Hy4.1-flash-NVFP4 \
+      --served-model-name hy4.1-flash \
+      --host {host} \
+      --port {port} \
+      --tensor-parallel-size {tensor_parallel} \
+      --enable-expert-parallel \
+      --dtype bfloat16 \
+      --reasoning-parser hy_v4 \
+      --tool-call-parser hy_v4 \
+      --enable-auto-tool-choice \
+      --limit-mm-per-prompt '{{"image":4,"video":0}}' \
+      --gpu-memory-utilization {gpu_memory_utilization} \
+      --kv-cache-memory-bytes {kv_cache_memory_bytes} \
+      --max-model-len {max_model_len} \
+      --max-num-seqs {max_num_seqs} \
+      --max-num-batched-tokens {max_num_batched_tokens} \
+      --speculative-config '{{"method":"dfly","num_speculative_tokens":{num_speculative_tokens}}}'
