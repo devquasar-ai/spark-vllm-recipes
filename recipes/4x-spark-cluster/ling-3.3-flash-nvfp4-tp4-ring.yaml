@@ -1,7 +1,7 @@
 # Recipe: Ling-3.3-flash NVFP4 on four DGX Sparks over a switchless 200G ring, TP=4, 262K tokens of context, DSpark speculative decoding, images.
 #
 # STATUS: works (2026-12-30). Chat, thinking, tool calls and images work; 5 of 5 hidden facts were found at 26K, 98K and 197K tokens.
-# KV cache ~0.51-0.54M tokens (vLLM sizes it from the free memory), startup ~7.5 min.
+# KV cache ~0.50-0.54M tokens (vLLM sizes it from the free memory), startup ~7.5 min.
 #
 # MEMORY: weights and drafter take ~85 GiB of each Spark's 121 GiB, and CPU and GPU share it. A model that takes too much freezes the machine.
 #   - Stop every other model first.
