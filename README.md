@@ -14,6 +14,7 @@ on real hardware; its header documents why it's configured the way it is.
 | [`2x-spark-pair/intellect-4-nvfp4-tp2.yaml`](recipes/2x-spark-pair/intellect-4-nvfp4-tp2.yaml) | [DevQuasar/PrimeIntellect.INTELLECT-4-NVFP4](https://huggingface.co/DevQuasar/PrimeIntellect.INTELLECT-4-NVFP4) | 2x DGX Spark, direct 200G cable | TP=2, MTP k=2, 1M context, prebuilt vLLM image plus a mod; **~39 tok/s single, ~252 total at 32 users** |
 | [`2x-spark-pair/hy4.1-flash-nvfp4-tp2.yaml`](recipes/2x-spark-pair/hy4.1-flash-nvfp4-tp2.yaml) | [DevQuasar/tencent.Hy4.1-flash-NVFP4](https://huggingface.co/DevQuasar/tencent.Hy4.1-flash-NVFP4) | 2x DGX Spark, direct 200G cable | TP=2, DFly k=4, 1M context, images, 4-bit Engram tables, official vLLM image plus a mod; **~45 tok/s single, ~191 total at 32 users** |
 | [`4x-spark-cluster/intellect-4-nvfp4-tp4-ring.yaml`](recipes/4x-spark-cluster/intellect-4-nvfp4-tp4-ring.yaml) | [DevQuasar/PrimeIntellect.INTELLECT-4-NVFP4](https://huggingface.co/DevQuasar/PrimeIntellect.INTELLECT-4-NVFP4) | 4x DGX Spark, **switchless 200G RDMA ring** | The same at TP=4; **~57 tok/s single, ~374 total at 32 users** |
+| [`4x-spark-cluster/ling-3.3-flash-nvfp4-tp4-ring.yaml`](recipes/4x-spark-cluster/ling-3.3-flash-nvfp4-tp4-ring.yaml) | [DevQuasar/inclusionAI.Ling-3.3-flash-NVFP4](https://huggingface.co/DevQuasar/inclusionAI.Ling-3.3-flash-NVFP4) | 4x DGX Spark, switchless 200G ring | TP=4, DSpark k=5, 262K context, images, official vLLM nightly image plus a mod; **~44 tok/s single, ~107 total at 16 users** |
 | [`4x-spark-cluster/glm-5.4-nvfp4-tp4-ring.yaml`](recipes/4x-spark-cluster/glm-5.4-nvfp4-tp4-ring.yaml) | [DevQuasar/zai-org.GLM-5.4-NVFP4](https://huggingface.co/DevQuasar/zai-org.GLM-5.4-NVFP4) | 4x DGX Spark, **switchless 200G RDMA ring** | TP=4, MTP k=3, 262K context, text only, prebuilt vLLM PR image plus a mod; **~21 tok/s single, ~62 total at 32 users** |
 | [`4x-spark-cluster/glm-5.4-nvfp4-tp4-ring-vision.yaml`](recipes/4x-spark-cluster/glm-5.4-nvfp4-tp4-ring-vision.yaml) | [DevQuasar/zai-org.GLM-5.4-NVFP4](https://huggingface.co/DevQuasar/zai-org.GLM-5.4-NVFP4) | 4x DGX Spark, **switchless 200G RDMA ring** | The recipe above with **image input** (up to 4 images per request) |
 | [`4x-spark-cluster/deepseek-v4.1-flash-1214-tp4-ring.yaml`](recipes/4x-spark-cluster/deepseek-v4.1-flash-1214-tp4-ring.yaml) | [deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) | 4x DGX Spark, **switchless 200G RDMA ring** (4 QSFP56 cables) | TP=4, DSpark k=7, 1M context, vision; **~66 tok/s single, ~216 sustained at 16** |
@@ -358,6 +359,79 @@ The API comes up at `http://<head-ip>:8000/v1`, model name `hy4.1-flash`. Thinki
 
 [`mods/hy41-engram4`](mods/hy41-engram4) is required: it teaches vLLM to read the 4-bit Engram tables. The experts in the checkpoint are
 from [RadixArk/Hy4.1-flash-NVFP4](https://huggingface.co/RadixArk/Hy4.1-flash-NVFP4).
+
+## Ling-3.3-flash NVFP4 on 4x DGX Spark over a switchless 200G ring
+
+The 342 GB [NVFP4 checkpoint](https://huggingface.co/DevQuasar/inclusionAI.Ling-3.3-flash-NVFP4) of Ling-3.3-flash (560B, 25B active, text and
+images) with 262K context and DSpark speculative decoding.
+
+> [!WARNING]
+> The model leaves little memory free, and on a Spark the CPU and GPU share it: a model that takes too much freezes the whole machine. Stop every
+> other model first, start [`tools/memguard.sh`](tools/memguard.sh) on all four Sparks as shown below, and don't raise `gpu_memory_utilization` or
+> turn on video.
+
+**Measured (December 2026):**
+
+| | |
+|---|---:|
+| Generation, one user (average of six kinds of text) | **44 tok/s** |
+| 16 parallel requests, total | **107 tok/s** |
+| Prompt processing | 1,530 tok/s (1K prompt), 1,878 (26K), 1,834 (197K) |
+| Context per request | 262,144 tokens |
+| KV cache | ~0.5M tokens |
+| Weights and drafter per Spark | ~85 GiB |
+| Free memory per Spark, lowest point | ~14 GiB |
+| Startup | ~7.5 minutes |
+
+**One user, by type of text** (5 draft tokens): story 30, explanation 38, facts 39, new code 42, code edit 52, copying text 62 tok/s.
+
+**Parallel requests** (all started together):
+
+| Users | Per user | Total | First token |
+|---:|---:|---:|---:|
+| 1 | 35.7 tok/s | **35.9 tok/s** | 0.5 s |
+| 2 | 25.9 tok/s | **49.0 tok/s** | 0.8 s |
+| 4 | 17.5 tok/s | **67.2 tok/s** | 1.6 s |
+| 8 | 12.5 tok/s | **93.4 tok/s** | 2.1 s |
+| 16 | 11.3 tok/s | **107.1 tok/s** | 4.3 s |
+
+Per user is the mean generation speed after the first token. Total is all output tokens over the whole run, including the time spent reading prompts.
+
+With 3 draft tokens and `max_num_batched_tokens` 8192, 4 users get 89 tok/s in total instead of 67, but one user's code is slower (36 instead of 42).
+To try it, set `num_speculative_tokens` in the recipe and `block_size` in `mods/ling33-b12x/dspark-config.json` to the same number.
+
+Checked with short chat, tool-call and image prompts, and with 5 facts hidden in prompts of 26K, 98K and 197K tokens (all found). No standard quality
+benchmark has been run.
+
+**Setup:**
+
+1. **Network:** cable and address the ring as in steps 1–3 of the DeepSeek ring section above.
+2. **Models:** put both in the Hugging Face cache **on every node** (~355 GB): download them once, then copy the two `models--...` folders in
+   `~/.cache/huggingface/hub/` to the others.
+   ```bash
+   hf download DevQuasar/inclusionAI.Ling-3.3-flash-NVFP4
+   hf download inclusionAI/Ling-3.3-flash-dspark
+   ```
+3. **Memory guard:** on **every** Spark, before each launch:
+   ```bash
+   nohup ./memguard.sh ling33 8 > /dev/null 2>&1 &
+   ```
+   It kills the container when less than 8 GiB is available, and ends by itself when the container is gone or doesn't come up within 5 minutes.
+4. **Launch** from the first node. The recipe pulls an official vLLM nightly image (28 GB):
+   ```bash
+   cd spark-vllm-docker
+   cp -r /path/to/spark-vllm-recipes/mods/ling33-b12x mods/
+   mkdir -p recipes/4x-spark-cluster
+   cp /path/to/spark-vllm-recipes/recipes/4x-spark-cluster/ling-3.3-flash-nvfp4-tp4-ring.yaml recipes/4x-spark-cluster/
+   ./run-recipe.sh recipes/4x-spark-cluster/ling-3.3-flash-nvfp4-tp4-ring.yaml \
+       --config .env.ring --no-ray -d --name ling33
+   ```
+
+The API comes up at `http://<head-ip>:8000/v1`, model name `ling-3.3-flash`. Thinking is on by default; turn it off per request with
+`"chat_template_kwargs": {"enable_thinking": false}`.
+
+[`mods/ling33-b12x`](mods/ling33-b12x) is required: it lets vLLM use its fast expert kernel for all of Ling's layers and prepares the drafter.
+The drafter config is adapted from [Xylolabs/Ling-3.3-flash-NVFP4](https://huggingface.co/Xylolabs/Ling-3.3-flash-NVFP4) (MIT).
 
 ## Qwen4-35B-A3B-NVFP4 on a 2x DGX Spark pair
 
